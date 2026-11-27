@@ -1,0 +1,632 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// -------------------------------------------------------------
+// 1. Authentication & User Management (Better-Auth Compatible)
+// -------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          String    @default("user")
+  permissions   Json?     @default("[]")
+  isBanned      Boolean   @default(false)
+  status        String    @default("active")
+  phone         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts      Account[]
+  sessions      Session[]
+  tokens        VerificationToken[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                   String    @id @default(cuid())
+  userId               String
+  accountId            String
+  providerId           String
+  password             String?
+  accessToken          String?
+  refreshToken         String?
+  idToken              String?
+  accessTokenExpiresAt DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+  @@map("account")
+}
+
+model VerificationToken {
+  id           String    @id @default(cuid())
+  token        String    @unique
+  userId       String?
+  type         String
+  email        String?
+  currentEmail String?
+  newEmail     String?
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
+
+  user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("verification_tokens")
+}
+
+// -------------------------------------------------------------
+// 2. Students & Admissions
+// -------------------------------------------------------------
+
+model Student {
+  id                     String    @id @default(cuid())
+  studentId              String    @unique
+  studentNameBangla      String?
+  studentNameEnglish     String?
+  studentImage           String?
+  roll                   String?
+  className              String?
+  previousClass          String?
+  sessionYear            String?   @default("২০২৬")
+  status                 String    @default("Approved")
+  activity               String    @default("active")
+  fatherNameBangla       String?
+  fatherNameEnglish      String?
+  motherNameBangla       String?
+  motherNameEnglish      String?
+  fatherMobile           String?
+  motherMobile           String?
+  guardianMobile         String?
+  gender                 String?
+  bloodGroup             String?
+  dateOfBirth            String?
+  birthCertificateNumber String?
+  nationality            String?   @default("বাংলাদেশী")
+  religion               String?   @default("ইসলাম")
+  
+  // Rich nested MongoDB structures preserved via PostgreSQL JSONB
+  currentAddress         Json?     @default("{}")
+  permanentAddress       Json?     @default("{}")
+  divisionPreHifz        Json?     @default("{\"active\": false}")
+  divisionHifz           Json?     @default("{\"active\": false}")
+  divisionAcademy        Json?     @default("{\"active\": false}")
+  officeUse              Json?     @default("{}")
+  seatPlan               Json?     @default("{}")
+  
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([status])
+  @@index([activity])
+  @@index([sessionYear])
+  @@index([className])
+  @@map("students")
+}
+
+model Admission {
+  id                     String    @id @default(cuid())
+  studentId              String    @default("Pending")
+  studentNameBangla      String?
+  studentNameEnglish     String?
+  studentImage           String?
+  roll                   String?
+  className              String?
+  previousClass          String?
+  sessionYear            String?   @default("২০২৬")
+  status                 String    @default("Pending")
+  activity               String    @default("active")
+  fatherNameBangla       String?
+  fatherNameEnglish      String?
+  motherNameBangla       String?
+  motherNameEnglish      String?
+  fatherMobile           String?
+  motherMobile           String?
+  guardianMobile         String?
+  gender                 String?
+  bloodGroup             String?
+  dateOfBirth            String?
+  birthCertificateNumber String?
+  nationality            String?   @default("বাংলাদেশী")
+  religion               String?   @default("ইসলাম")
+
+  currentAddress         Json?     @default("{}")
+  permanentAddress       Json?     @default("{}")
+  divisionPreHifz        Json?     @default("{\"active\": false}")
+  divisionHifz           Json?     @default("{\"active\": false}")
+  divisionAcademy        Json?     @default("{\"active\": false}")
+  officeUse              Json?     @default("{}")
+  seatPlan               Json?     @default("{}")
+
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("admissions")
+}
+
+model Counter {
+  id            String @id // e.g. "studentId", "receiptNo_202610"
+  sequenceValue Int    @default(0) @map("sequence_value")
+
+  @@map("counters")
+}
+
+model DeletedStudentId {
+  id            String   @id @default(cuid())
+  sequenceValue Int      @map("sequence_value")
+  deletedAt     DateTime @default(now())
+
+  @@index([sequenceValue])
+  @@map("deleted_student_ids")
+}
+
+// -------------------------------------------------------------
+// 3. Teachers, Staff & Attendance
+// -------------------------------------------------------------
+
+model Teacher {
+  id             String    @id @default(cuid())
+  teacherId      String?   @unique
+  fullName       String
+  nameEnglish    String?
+  email          String    @unique
+  phone          String?
+  designation    String?
+  role           String?   @default("teacher")
+  dateOfBirth    String?
+  bloodGroup     String?
+  address        String?
+  profileImage   String?
+  bio            String?
+  hardSkills     String?
+  softSkills     String?
+  edTechSkills   String?
+  isPublicView   Boolean   @default(true)
+  order          Int       @default(99)
+  priority       Int       @default(99)
+
+  // Subdocuments & arrays stored as JSONB
+  addressDetails Json?     @default("{}")
+  bankAccount    Json?     @default("{}")
+  socialLinks    Json?     @default("{}")
+  academic       Json?     @default("[]")
+  experience     Json?     @default("[]")
+  publications   Json?     @default("[]")
+  certifications Json?     @default("[]")
+  awards         Json?     @default("[]")
+  references     Json?     @default("[]")
+
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([isPublicView])
+  @@map("teachers")
+}
+
+model TeacherAttendance {
+  id                 String    @id @default(cuid())
+  teacherEmail       String
+  teacherName        String?
+  teacherId          String?
+  teacherDesignation String?
+  date               String    // "YYYY-MM-DD"
+  checkInTime        DateTime?
+  checkInLocation    Json?
+  checkInStatus      String?   // "On Time", "Late"
+  checkInComment     String?
+  checkOutTime       DateTime?
+  checkOutLocation   Json?
+  checkOutStatus     String?   // "On Time", "Early"
+  checkOutComment    String?
+  shifts             Json?     @default("[]")
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@unique([teacherEmail, date])
+  @@index([date])
+  @@map("teacher_attendance")
+}
+
+model Staff {
+  id           String    @id @default(cuid())
+  staffId      String    @unique
+  fullName     String
+  nameEnglish  String?
+  designation  String
+  department   String    @default("প্রশাসন ও সেবা")
+  email        String?
+  phone        String?
+  bloodGroup   String?
+  joiningDate  String?
+  dateOfBirth  String?
+  address      String?
+  profileImage String?
+  bio          String?
+  order        Int       @default(99)
+  priority     Int       @default(99)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([order])
+  @@index([department])
+  @@map("staff")
+}
+
+model StaffAttendance {
+  id          String    @id @default(cuid())
+  staffId     String
+  staffName   String?
+  staffEmail  String?
+  designation String?
+  date        String    // "YYYY-MM-DD"
+  term1       Json?     // { checkInTime, status, comment, location }
+  term2       Json?     // { checkOutTime, status, comment, location }
+  status      String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([staffId, date])
+  @@index([date])
+  @@map("staff_attendance")
+}
+
+model StudentAttendance {
+  id             String    @id @default(cuid())
+  date           String    // "YYYY-MM-DD"
+  className      String
+  sessionYear    String
+  division       String    @default("সাধারণ")
+  records        Json      @default("[]") // [{ studentId, studentName, roll, status, remarks, updatedAt }]
+  totalStudents  Int       @default(0)
+  presentCount   Int       @default(0)
+  absentCount    Int       @default(0)
+  lateCount      Int       @default(0)
+  attendanceRate Int       @default(0)
+  recordedBy     String?   @default("admin")
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([date, className, sessionYear])
+  @@index([date])
+  @@index([className])
+  @@map("students_attendance")
+}
+
+// -------------------------------------------------------------
+// 4. Academics, Routine, Exams & Grading
+// -------------------------------------------------------------
+
+model Mark {
+  id           String    @id @default(cuid())
+  studentId    String
+  studentName  String?
+  roll         String?
+  class        String
+  subject      String
+  year         String    // "২০২৬"
+  isPublished  Boolean   @default(false)
+  term1        Json?     @default("{\"ct\": null, \"exam\": null, \"isPublished\": false}")
+  term2        Json?     @default("{\"ct\": null, \"exam\": null, \"isPublished\": false}")
+  annual       Json?     @default("{\"ct\": null, \"exam\": null, \"isPublished\": false}")
+  teacherEmail String?
+  updatedBy    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([studentId, year, subject])
+  @@index([class, year])
+  @@index([studentId, year])
+  @@map("marks")
+}
+
+model Routine {
+  id            String    @id @default(cuid())
+  examTitle     String
+  hijriYear     String?   @default("")
+  gregorianYear String?   @default("")
+  note          String?   @default("")
+  dates         Json      @default("[]") // [{ id, gregorian, day }]
+  routineData   Json      @default("[]") // [{ class, subjects }]
+  division      String    @default("all")
+  academyType   String    @default("all")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([examTitle, hijriYear, division])
+  @@map("routines")
+}
+
+model SeatPlan {
+  id        String    @id @default(cuid())
+  studentId String
+  examName  String
+  roll      String?
+  room      String?
+  building  String?
+  seatNo    String?
+  bench     String?
+  row       String?
+  column    String?
+  hallNo    String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([examName, studentId])
+  @@index([studentId])
+  @@map("seat_plans")
+}
+
+model Syllabus {
+  id         String    @id @default(cuid())
+  department String
+  class      String    @unique
+  order      Int       @default(99)
+  subjects   Json      @default("[]") // String array of subjects
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([order])
+  @@map("syllabus")
+}
+
+model Exam {
+  id          String    @id @default(cuid())
+  title       String
+  sessionYear String?
+  status      String?   @default("active")
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@map("exams")
+}
+
+// -------------------------------------------------------------
+// 5. Finance & Accounting
+// -------------------------------------------------------------
+
+model FinanceFund {
+  id             String    @id @default(cuid())
+  fundKey        String    @unique
+  name           String
+  nameBn         String?
+  accountNumber  String    @unique
+  openingBalance Float     @default(0)
+  currentBalance Float     @default(0)
+  openingDate    String?
+  openingMonth   String?
+  isActive       Boolean   @default(true)
+  isDefault      Boolean   @default(false)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@map("finance_funds")
+}
+
+model FinanceIncome {
+  id            String    @id @default(cuid())
+  receiptNo     String    @unique
+  voucherNo     String?
+  accountNumber String?
+  fundKey       String?
+  payerName     String?   @default("N/A")
+  payerType     String?   @default("donor")
+  donorName     String?
+  studentId     String?
+  studentName   String?
+  className     String?
+  discount      Float     @default(0)
+  date          String    // "YYYY-MM-DD"
+  month         String    // "YYYY-MM"
+  items         Json      @default("[]") // [{ head, amount, accountNumber }]
+  totalIncome   Float     @default(0)
+  paymentMethod String    @default("Cash")
+  transactionId String?
+  senderNumber  String?
+  bankName      String?
+  description   String?
+  status        String    @default("approved")
+  entryBy       String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([studentId, month])
+  @@index([date])
+  @@index([month])
+  @@map("finance_incomes")
+}
+
+model FinanceExpense {
+  id            String    @id @default(cuid())
+  voucherNo     String    @unique
+  accountNumber String?
+  fundKey       String?
+  receiverName  String?
+  advanceAmount Float?    @default(0)
+  chequeNo      String?
+  date          String    // "YYYY-MM-DD"
+  month         String    // "YYYY-MM"
+  items         Json      @default("[]") // [{ head, amount, accountNumber }]
+  totalExpense  Float     @default(0)
+  paymentMethod String    @default("Cash")
+  description   String?
+  status        String    @default("approved")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([date])
+  @@index([month])
+  @@map("finance_expenses")
+}
+
+model FinanceCategory {
+  id            String    @id @default(cuid())
+  name          String
+  nameBn        String?
+  type          String    // "income" or "expense"
+  code          String?
+  fundKey       String?
+  accountNumber String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([type])
+  @@map("finance_categories")
+}
+
+model Fee {
+  id        String    @id @default(cuid())
+  studentId String
+  month     String
+  amount    Float     @default(0)
+  status    String    @default("due") // "paid" or "due"
+  items     Json?     @default("[]")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([studentId, month])
+  @@map("fees")
+}
+
+model FeeStructure {
+  id          String    @id @default(cuid())
+  className   String    @unique
+  heads       Json      @default("[]")
+  totalAmount Float     @default(0)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@map("fee_structures")
+}
+
+model FinanceReceipt {
+  id        String    @id @default(cuid())
+  receiptNo String    @unique
+  data      Json
+  createdAt DateTime  @default(now())
+
+  @@map("finance_receipts")
+}
+
+// -------------------------------------------------------------
+// 6. Communications, Media, Feedbacks & Settings
+// -------------------------------------------------------------
+
+model Notice {
+  id            String    @id @default(cuid())
+  title         String
+  description   String?   @default("")
+  category      String?   @default("general")
+  priority      String?   @default("normal")
+  showInTicker  Boolean   @default(false)
+  isActive      Boolean   @default(true)
+  publishDate   DateTime  @default(now())
+  expiryDate    DateTime?
+  attachmentUrl String?   @default("")
+  createdBy     String?   @default("Admin")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([isActive, showInTicker])
+  @@index([publishDate])
+  @@map("notices")
+}
+
+model GalleryItem {
+  id        String    @id @default(cuid())
+  title     String?
+  type      String    // "photo" or "video"
+  url       String?
+  caption   String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([type])
+  @@map("gallery")
+}
+
+model Setting {
+  id        String   @id @default(cuid())
+  type      String   @unique // "admission_guideline", "admit_card_settings", etc.
+  data      Json     @default("{}")
+  updatedAt DateTime @updatedAt
+
+  @@map("settings")
+}
+
+model ParentFeedback {
+  id              String    @id @default(cuid())
+  studentId       String
+  studentName     String?
+  roll            String?
+  className       String?
+  parentName      String?
+  parentPhone     String?
+  parentEmail     String?
+  feedbackType    String?
+  feedbackSubject String?
+  message         String
+  rating          String?
+  status          String?   @default("pending")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([studentId])
+  @@map("parent_feedbacks")
+}
+
+model TeacherFeedback {
+  id             String    @id @default(cuid())
+  studentId      String
+  studentName    String?
+  teacherName    String?
+  designation    String?
+  subject        String?
+  date           String    // "YYYY-MM-DD"
+  rating         String?
+  ratingLevel    String?
+  remark         String
+  advice         String?
+  category       String?   @default("general")
+  isAcknowledged Boolean   @default(false)
+  acknowledgedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([studentId, isAcknowledged])
+  @@map("teacher_feedbacks")
+}

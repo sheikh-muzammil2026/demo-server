@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { prisma: defaultPrisma } = require("../config/prisma");
 
 // শিক্ষাবর্ষ / সেশন স্যানিটাইজেশন হেল্পার (একক বছর নিশ্চিত করতে)
 const sanitizeYear = (yearStr, fallback = "") => {
@@ -74,15 +75,16 @@ const getClientBaseUrl = (req) => {
 };
 
 // অথেনটিকেশন ও আরবেক (RBAC) হেল্পার ফাংশন ফ্যাক্টরি
-function createAuthHelpers(collections) {
-  const { usersCollection, teachersCollection } = collections;
+function createAuthHelpers(dbOrCollections) {
+  const prisma = dbOrCollections?.user ? dbOrCollections : defaultPrisma;
 
   const getAuthUser = async (req) => {
     const email =
       req.headers["x-user-email"] ||
       req.body?.teacherEmail ||
       req.body?.teacher ||
-      req.query?.userEmail;
+      req.query?.userEmail ||
+      req.query?.email;
 
     if (!email) {
       return null;
@@ -90,36 +92,49 @@ function createAuthHelpers(collections) {
 
     const cleanEmail = String(email).trim().toLowerCase();
 
-    // Better-auth user কালেকশন থেকে রোল যাচাই
-    const user = await usersCollection.findOne({
-      email: { $regex: new RegExp(`^${cleanEmail}$`, "i") },
-    });
+    try {
+      // 1. User মডেল থেকে রোল ও পারমিশন যাচাই
+      const user = await prisma.user.findFirst({
+        where: {
+          email: { equals: cleanEmail, mode: "insensitive" },
+        },
+      });
 
-    if (user) {
-      return {
-        id: user._id || user.id,
-        email: user.email,
-        name: user.name,
-        role: (user.role || "").toLowerCase(),
-        permissions: Array.isArray(user.permissions) ? user.permissions : [],
-      };
+      if (user) {
+        return {
+          id: user.id,
+          _id: user.id,
+          email: user.email,
+          name: user.name,
+          role: (user.role || "").toLowerCase(),
+          permissions: Array.isArray(user.permissions) ? user.permissions : [],
+          isBanned: Boolean(user.isBanned || user.status === "banned"),
+        };
+      }
+
+      // 2. Teacher মডেল থেকে যাচাই
+      const teacher = await prisma.teacher.findFirst({
+        where: {
+          email: { equals: cleanEmail, mode: "insensitive" },
+        },
+      });
+
+      if (teacher) {
+        return {
+          id: teacher.id,
+          _id: teacher.id,
+          teacherId: teacher.teacherId,
+          email: teacher.email,
+          name: teacher.fullName || teacher.nameEnglish,
+          designation: teacher.designation,
+          role: (teacher.role || "teacher").toLowerCase(),
+        };
+      }
+    } catch (err) {
+      console.warn("getAuthUser Prisma query error:", err.message);
     }
 
-    // টিচার কালেকশনে খোঁজ করা
-    const teacher = await teachersCollection.findOne({
-      email: { $regex: new RegExp(`^${cleanEmail}$`, "i") },
-    });
-
-    if (teacher) {
-      return {
-        id: teacher._id,
-        email: teacher.email,
-        name: teacher.name || teacher.teacherName,
-        role: (teacher.role || "teacher").toLowerCase(),
-      };
-    }
-
-    // ডাটাবেজে ইউজার না থাকলে হেডার বা বডির রোল ফলব্যাক
+    // 3. ডাটাবেজে ইউজার না থাকলে হেডার বা বডির রোল ফলব্যাক
     const fallbackRole = (
       req.headers["x-user-role"] ||
       req.body?.userRole ||

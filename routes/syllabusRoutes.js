@@ -1,3 +1,7 @@
+const express = require("express");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList } = require("../utils/prismaHelpers");
+
 // ডিফল্ট সিলেবাস ডাটা (সকল বিভাগ ও শ্রেণিভিত্তিক বিষয়সমূহ)
 const DEFAULT_SYLLABUS = [
   {
@@ -224,46 +228,41 @@ const DEFAULT_SYLLABUS = [
   },
 ];
 
-const express = require("express");
-
 function syllabusRoutes(collectionsOrApp, helpers, database) {
   let app = null;
-  let collections = collectionsOrApp;
   let authHelpers = helpers;
 
   if (
     collectionsOrApp &&
-    typeof collectionsOrApp.use === "function" &&
-    helpers &&
-    helpers.syllabusCollection
+    typeof collectionsOrApp.use === "function"
   ) {
     app = collectionsOrApp;
-    collections = helpers;
-    authHelpers = database;
+    authHelpers = database || helpers;
   }
 
   const router = express.Router();
-  const { syllabusCollection } = collections;
-  const { getAuthUser, isAdminUser } = authHelpers;
+  const prisma = defaultPrisma;
+  const { getAuthUser, isAdminUser } = authHelpers || {};
 
   // সিলেবাস কালেকশন অটো-সিড ফাংশন
   const ensureSyllabusData = async () => {
     try {
-      const count = await syllabusCollection.countDocuments();
+      const count = await prisma.syllabus.count();
       if (count === 0) {
-        await syllabusCollection.insertMany(DEFAULT_SYLLABUS);
-        console.log("Initial syllabus collection seeded successfully.");
-      } else {
         for (const item of DEFAULT_SYLLABUS) {
-          await syllabusCollection.updateOne(
-            { class: item.class },
-            { $setOnInsert: item },
-            { upsert: true },
-          );
+          await prisma.syllabus.create({
+            data: {
+              department: item.department,
+              class: item.class,
+              order: item.order,
+              subjects: item.subjects,
+            },
+          }).catch(() => {});
         }
+        console.log("Initial syllabus collection seeded successfully in PostgreSQL.");
       }
     } catch (err) {
-      console.error("Error ensuring syllabus data:", err);
+      console.error("Error ensuring syllabus data:", err.message);
     }
   };
 
@@ -280,12 +279,15 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
       const { class: className } = req.query;
 
       if (className) {
-        const item = await syllabusCollection.findOne({ class: className });
+        const item = await prisma.syllabus.findUnique({
+          where: { class: String(className).trim() },
+        });
+
         if (item) {
           return res.status(200).json({
             success: true,
-            data: item,
-            subjects: item.subjects || [],
+            data: serializeDoc(item),
+            subjects: Array.isArray(item.subjects) ? item.subjects : [],
           });
         }
         return res.status(404).json({
@@ -295,16 +297,17 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const allSyllabus = await syllabusCollection
-        .find({})
-        .sort({ order: 1 })
-        .toArray();
+      const allSyllabus = await prisma.syllabus.findMany({
+        orderBy: { order: "asc" },
+      });
+
+      const serializedSyllabus = serializeList(allSyllabus);
 
       // সহজ ব্যবহারের জন্য classSubjects অবজেক্ট তৈরি
       const classSubjects = {};
       const categories = {};
-      allSyllabus.forEach((item) => {
-        classSubjects[item.class] = item.subjects || [];
+      serializedSyllabus.forEach((item) => {
+        classSubjects[item.class] = Array.isArray(item.subjects) ? item.subjects : [];
         const dept = item.department || "অন্যান্য";
         if (!categories[dept]) categories[dept] = [];
         categories[dept].push(item.class);
@@ -312,7 +315,7 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
 
       res.status(200).json({
         success: true,
-        data: allSyllabus,
+        data: serializedSyllabus,
         classSubjects: classSubjects,
         categories: categories,
       });
@@ -340,34 +343,37 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const authUser = await getAuthUser(req);
-      if (!isAdminUser(authUser)) {
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      if (isAdminUser && !isAdminUser(authUser)) {
         return res.status(403).json({
           success: false,
           message: "শুধুমাত্র অ্যাডমিন সিলেবাস পরিবর্তন করতে পারেন।",
         });
       }
 
-      const updateDoc = {
-        $set: {
-          class: className,
+      const cleanClass = String(className).trim();
+      const orderNum = order !== undefined ? Number(order) : 99;
+
+      const result = await prisma.syllabus.upsert({
+        where: { class: cleanClass },
+        create: {
+          class: cleanClass,
           department: department || "অন্যান্য",
           subjects: subjects,
-          order: order !== undefined ? Number(order) : 99,
+          order: orderNum,
+        },
+        update: {
+          department: department || "অন্যান্য",
+          subjects: subjects,
+          order: orderNum,
           updatedAt: new Date(),
         },
-      };
-
-      const result = await syllabusCollection.updateOne(
-        { class: className },
-        updateDoc,
-        { upsert: true },
-      );
+      });
 
       res.status(200).json({
         success: true,
         message: "সিলেবাস সফলভাবে সংরক্ষিত হয়েছে।",
-        result: result,
+        result: serializeDoc(result),
       });
     } catch (error) {
       console.error("Save syllabus error:", error);

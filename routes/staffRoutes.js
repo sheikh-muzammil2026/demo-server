@@ -1,5 +1,4 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
 const {
   isWithinMadrasaGeofence,
   getDhakaTime,
@@ -456,9 +455,7 @@ function staffRoutes(collections, authHelpers, database) {
         ],
       };
 
-      if (ObjectId.isValid(clean)) {
-        query.$or.push({ _id: new ObjectId(clean) });
-      }
+      query.$or.push({ _id: clean });
 
       const staff = await staffCollection.findOne(query);
       if (!staff) {
@@ -1134,12 +1131,7 @@ function staffRoutes(collections, authHelpers, database) {
         });
       }
 
-      let filter = {};
-      if (ObjectId.isValid(targetId)) {
-        filter = { _id: new ObjectId(targetId) };
-      } else {
-        filter = { staffId: targetId };
-      }
+      const filter = { $or: [{ _id: String(targetId) }, { staffId: String(targetId) }] };
 
       updateFields.updatedAt = new Date();
 
@@ -1181,9 +1173,7 @@ function staffRoutes(collections, authHelpers, database) {
         });
       }
 
-      const filter = ObjectId.isValid(id)
-        ? { _id: new ObjectId(id) }
-        : { staffId: id };
+      const filter = { $or: [{ _id: String(id) }, { staffId: String(id) }] };
 
       await staffCollection.deleteOne(filter);
 

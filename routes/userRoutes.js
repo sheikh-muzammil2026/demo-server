@@ -1,6 +1,7 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
 const crypto = require("node:crypto");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc } = require("../utils/prismaHelpers");
 const {
   sendPasswordChangedNotification,
   sendEmailVerificationEmail,
@@ -8,9 +9,8 @@ const {
 
 function userRoutes(collections, helpers) {
   const router = express.Router();
-  const { usersCollection, accountsCollection, verificationTokensCollection } =
-    collections;
-  const { hashUserPassword, verifyUserPassword, getClientBaseUrl } = helpers;
+  const prisma = collections?.user ? collections : defaultPrisma;
+  const { hashUserPassword, verifyUserPassword, getClientBaseUrl } = helpers || {};
 
   /**
    * ১. প্রোফাইল ইনফো আপডেট API (নাম ও ছবি)
@@ -27,16 +27,19 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const query = {};
+      let user = null;
       if (userId) {
-        query._id = ObjectId.isValid(userId) ? new ObjectId(userId) : userId;
+        user = await prisma.user.findFirst({
+          where: { id: String(userId) },
+        });
       } else if (email) {
-        query.email = {
-          $regex: new RegExp(`^${String(email).trim()}$`, "i"),
-        };
+        user = await prisma.user.findFirst({
+          where: {
+            email: { equals: String(email).trim(), mode: "insensitive" },
+          },
+        });
       }
 
-      const user = await usersCollection.findOne(query);
       if (!user) {
         return res.status(404).json({
           success: false,
@@ -44,22 +47,21 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const updateFields = { updatedAt: new Date() };
-      if (name !== undefined) updateFields.name = String(name).trim();
-      if (image !== undefined) updateFields.image = String(image).trim();
+      const updateData = {};
+      if (name !== undefined) updateData.name = String(name).trim();
+      if (image !== undefined) updateData.image = String(image).trim();
 
-      await usersCollection.updateOne(
-        { _id: user._id },
-        { $set: updateFields },
-      );
-
-      const updatedUser = await usersCollection.findOne({ _id: user._id });
+      const updatedUser = await prisma.user.update({
+        where: { id: user.id },
+        data: updateData,
+      });
 
       res.json({
         success: true,
         message: "প্রোফাইল সফলভাবে আপডেট করা হয়েছে।",
         user: {
-          id: updatedUser._id,
+          id: updatedUser.id,
+          _id: updatedUser.id,
           name: updatedUser.name,
           email: updatedUser.email,
           image: updatedUser.image,
@@ -110,12 +112,14 @@ function userRoutes(collections, helpers) {
 
       let user = null;
       if (userId) {
-        user = await usersCollection.findOne({
-          _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId,
+        user = await prisma.user.findFirst({
+          where: { id: String(userId) },
         });
       } else if (email) {
-        user = await usersCollection.findOne({
-          email: { $regex: new RegExp(`^${String(email).trim()}$`, "i") },
+        user = await prisma.user.findFirst({
+          where: {
+            email: { equals: String(email).trim(), mode: "insensitive" },
+          },
         });
       }
 
@@ -126,12 +130,12 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      // অ্যাকাউন্ট কালেকশন থেকে ক্রিডেনশিয়ালস যাচাই
-      const account = await accountsCollection.findOne({
-        $or: [
-          { userId: user._id, providerId: "credential" },
-          { userId: String(user._id), providerId: "credential" },
-        ],
+      // অ্যাকাউন্ট টেবিল থেকে ক্রেডেনশিয়ালস যাচাই
+      const account = await prisma.account.findFirst({
+        where: {
+          userId: user.id,
+          providerId: "credential",
+        },
       });
 
       if (!account || !account.password) {
@@ -155,15 +159,13 @@ function userRoutes(collections, helpers) {
 
       const newHashedPassword = await hashUserPassword(newPassword);
 
-      await accountsCollection.updateOne(
-        { _id: account._id },
-        {
-          $set: {
-            password: newHashedPassword,
-            updatedAt: new Date(),
-          },
+      await prisma.account.update({
+        where: { id: account.id },
+        data: {
+          password: newHashedPassword,
+          updatedAt: new Date(),
         },
-      );
+      });
 
       // সুরক্ষার জন্য নোটিফিকেশন ইমেইল প্রেরণ
       sendPasswordChangedNotification({
@@ -204,12 +206,14 @@ function userRoutes(collections, helpers) {
 
       let user = null;
       if (userId) {
-        user = await usersCollection.findOne({
-          _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId,
+        user = await prisma.user.findFirst({
+          where: { id: String(userId) },
         });
       } else if (email) {
-        user = await usersCollection.findOne({
-          email: { $regex: new RegExp(`^${String(email).trim()}$`, "i") },
+        user = await prisma.user.findFirst({
+          where: {
+            email: { equals: String(email).trim(), mode: "insensitive" },
+          },
         });
       }
 
@@ -228,9 +232,11 @@ function userRoutes(collections, helpers) {
       }
 
       // নতুন ইমেইলটি অন্য কারো দ্বারা ব্যবহৃত কিনা পরীক্ষা
-      const existingWithEmail = await usersCollection.findOne({
-        email: { $regex: new RegExp(`^${cleanNewEmail}$`, "i") },
-        _id: { $ne: user._id },
+      const existingWithEmail = await prisma.user.findFirst({
+        where: {
+          email: { equals: cleanNewEmail, mode: "insensitive" },
+          id: { not: user.id },
+        },
       });
 
       if (existingWithEmail) {
@@ -244,22 +250,26 @@ function userRoutes(collections, helpers) {
       const token = crypto.randomBytes(32).toString("hex");
       const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
 
-      await verificationTokensCollection.deleteMany({
-        userId: user._id,
-        type: "email_update",
+      await prisma.verificationToken.deleteMany({
+        where: {
+          userId: user.id,
+          type: "email_update",
+        },
       });
 
-      await verificationTokensCollection.insertOne({
-        token,
-        userId: user._id,
-        type: "email_update",
-        currentEmail: user.email,
-        newEmail: cleanNewEmail,
-        expiresAt,
-        createdAt: new Date(),
+      await prisma.verificationToken.create({
+        data: {
+          token,
+          userId: user.id,
+          type: "email_update",
+          currentEmail: user.email,
+          newEmail: cleanNewEmail,
+          expiresAt,
+          createdAt: new Date(),
+        },
       });
 
-      const baseUrl = getClientBaseUrl(req);
+      const baseUrl = getClientBaseUrl ? getClientBaseUrl(req) : (process.env.CLIENT_BASE_URL || "http://localhost:3000");
       const verifyUrl = `${baseUrl}/verify-update?token=${token}&type=email`;
 
       await sendEmailVerificationEmail({
@@ -301,9 +311,11 @@ function userRoutes(collections, helpers) {
       }
 
       const tokenType = type === "email" ? "email_update" : type;
-      const tokenDoc = await verificationTokensCollection.findOne({
-        token,
-        type: tokenType,
+      const tokenDoc = await prisma.verificationToken.findFirst({
+        where: {
+          token,
+          type: tokenType,
+        },
       });
 
       if (!tokenDoc) {
@@ -314,7 +326,9 @@ function userRoutes(collections, helpers) {
       }
 
       if (new Date() > new Date(tokenDoc.expiresAt)) {
-        await verificationTokensCollection.deleteOne({ _id: tokenDoc._id });
+        await prisma.verificationToken.delete({
+          where: { id: tokenDoc.id },
+        }).catch(() => {});
         return res.status(400).json({
           success: false,
           message:
@@ -322,28 +336,28 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      if (tokenDoc.type === "email_update" && tokenDoc.newEmail) {
+      if (tokenDoc.type === "email_update" && tokenDoc.newEmail && tokenDoc.userId) {
         const newEmail = tokenDoc.newEmail.toLowerCase().trim();
 
-        // ইউজার কালেকশনে ইমেইল আপডেট
-        await usersCollection.updateOne(
-          { _id: tokenDoc.userId },
-          { $set: { email: newEmail, updatedAt: new Date() } },
-        );
+        // ইউজার টেবিলে ইমেইল আপডেট
+        await prisma.user.update({
+          where: { id: tokenDoc.userId },
+          data: { email: newEmail, updatedAt: new Date() },
+        });
 
-        // অ্যাকাউন্ট কালেকশনেও ইমেইল/অ্যাকাউন্ট আইডি আপডেট (যদি credential থাকে)
-        await accountsCollection.updateOne(
-          {
-            $or: [
-              { userId: tokenDoc.userId, providerId: "credential" },
-              { userId: String(tokenDoc.userId), providerId: "credential" },
-            ],
+        // অ্যাকাউন্ট টেবিলে পাসওয়ার্ড বা ক্রেডেনশিয়াল আপডেট
+        await prisma.account.updateMany({
+          where: {
+            userId: tokenDoc.userId,
+            providerId: "credential",
           },
-          { $set: { updatedAt: new Date() } },
-        );
+          data: { updatedAt: new Date() },
+        });
 
         // টোকেন মুছে ফেলা
-        await verificationTokensCollection.deleteOne({ _id: tokenDoc._id });
+        await prisma.verificationToken.delete({
+          where: { id: tokenDoc.id },
+        }).catch(() => {});
 
         return res.json({
           success: true,
@@ -385,16 +399,19 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const query = {};
+      let user = null;
       if (userId) {
-        query._id = ObjectId.isValid(userId) ? new ObjectId(userId) : userId;
+        user = await prisma.user.findFirst({
+          where: { id: String(userId) },
+        });
       } else if (email) {
-        query.email = {
-          $regex: new RegExp(`^${String(email).trim()}$`, "i"),
-        };
+        user = await prisma.user.findFirst({
+          where: {
+            email: { equals: String(email).trim(), mode: "insensitive" },
+          },
+        });
       }
 
-      const user = await usersCollection.findOne(query);
       if (!user) {
         return res.status(404).json({
           success: false,
@@ -405,8 +422,8 @@ function userRoutes(collections, helpers) {
       res.status(200).json({
         success: true,
         user: {
-          id: user._id.toString(),
-          _id: user._id.toString(),
+          id: String(user.id),
+          _id: String(user.id),
           name: user.name,
           email: user.email,
           role: user.role,

@@ -1,47 +1,46 @@
 const express = require("express");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList, sanitizeYear } = require("../utils/prismaHelpers");
 
 function resultRoutes(collectionsOrApp, helpers, database) {
   let app = null;
-  let collections = collectionsOrApp;
   let authHelpers = helpers;
 
   if (
     collectionsOrApp &&
-    typeof collectionsOrApp.use === "function" &&
-    helpers &&
-    helpers.marksCollection
+    typeof collectionsOrApp.use === "function"
   ) {
     app = collectionsOrApp;
-    collections = helpers;
-    authHelpers = database;
+    authHelpers = database || helpers;
   }
 
   const router = express.Router();
-  const { marksCollection, studentsCollection, admissionCollection } =
-    collections;
-  const { getAuthUser, isAdminUser, sanitizeYear } = authHelpers;
+  const prisma = defaultPrisma;
+  const { getAuthUser, isAdminUser } = authHelpers || {};
 
   const getStudentClass = (s) => {
     if (!s) return "N/A";
-    if (s.divisionAcademy?.active && s.divisionAcademy?.class)
-      return s.divisionAcademy.class;
-    if (s.divisionHifz?.active && s.divisionHifz?.class)
-      return s.divisionHifz.class;
-    if (s.divisionPreHifz?.active && s.divisionPreHifz?.class)
-      return s.divisionPreHifz.class;
+    const academy = typeof s.divisionAcademy === "object" ? s.divisionAcademy : {};
+    const hifz = typeof s.divisionHifz === "object" ? s.divisionHifz : {};
+    const preHifz = typeof s.divisionPreHifz === "object" ? s.divisionPreHifz : {};
+    const officeUse = typeof s.officeUse === "object" ? s.officeUse : {};
+
+    if (academy?.active && academy?.class) return academy.class;
+    if (hifz?.active && hifz?.class) return hifz.class;
+    if (preHifz?.active && preHifz?.class) return preHifz.class;
     return (
-      s.divisionHifz?.class ||
-      s.divisionPreHifz?.class ||
-      s.divisionAcademy?.class ||
-      s.officeUse?.recommendedClass ||
+      hifz?.class ||
+      preHifz?.class ||
+      academy?.class ||
+      officeUse?.recommendedClass ||
+      s.className ||
       s.class ||
       "N/A"
     );
   };
 
   /**
-   * ডুপ্লিকেট সাবজেক্ট মার্কস রিমুভ করার হেল্পার।
-   * একই বিষয়ে একাধিক রেকর্ড থাকলে বর্তমান ক্লাস, পাবলিশড স্ট্যাটাস এবং সর্বশেষ আপডেটকৃত এন্ট্রিটি রাখা হয়।
+   * ডুপ্লিকেট সাবজেক্ট মার্কস রিমুভ করার হেল্পার
    */
   const deduplicateSubjectMarks = (marksArray = [], preferredClass = "") => {
     if (!Array.isArray(marksArray) || marksArray.length <= 1) {
@@ -103,8 +102,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
    */
   router.post("/api/admin/results/migrate-publish-status", async (req, res) => {
     try {
-      const authUser = await getAuthUser(req);
-      if (!isAdminUser(authUser)) {
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      if (isAdminUser && !isAdminUser(authUser)) {
         return res.status(403).json({
           success: false,
           message:
@@ -112,28 +111,22 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const filter = {
-        $or: [{ isPublished: { $exists: false } }, { isPublished: null }],
-      };
-
-      const updateDoc = {
-        $set: {
+      const result = await prisma.mark.updateMany({
+        where: {
+          OR: [{ isPublished: false }],
+        },
+        data: {
           isPublished: false,
-          "term1.isPublished": false,
-          "term2.isPublished": false,
-          "annual.isPublished": false,
           updatedAt: new Date(),
         },
-      };
-
-      const result = await marksCollection.updateMany(filter, updateDoc);
+      });
 
       res.status(200).json({
         success: true,
         message:
           "রেজাল্ট ডকুমেন্টে isPublished সফলভাবে মাইগ্রেট ও সেট করা হয়েছে।",
-        matchedCount: result.matchedCount,
-        modifiedCount: result.modifiedCount,
+        matchedCount: result.count,
+        modifiedCount: result.count,
       });
     } catch (error) {
       console.error("Migration endpoint error:", error);
@@ -151,8 +144,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
    */
   const handlePublishToggle = async (req, res) => {
     try {
-      const authUser = await getAuthUser(req);
-      if (!isAdminUser(authUser)) {
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      if (isAdminUser && !isAdminUser(authUser)) {
         return res.status(403).json({
           success: false,
           message:
@@ -172,8 +165,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const targetPublished = Boolean(isPublished);
       const academicYear = sanitizeYear(year, "২০২৬");
 
-      const filter = {
-        year: { $regex: new RegExp(`^${academicYear}`) },
+      const where = {
+        year: { startsWith: academicYear },
       };
 
       if (
@@ -182,117 +175,45 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         studentClass !== "সকল" &&
         studentClass !== "সকল শ্রেণি"
       ) {
-        filter.class = studentClass;
+        where.class = studentClass;
       }
 
-      const updateSet = {
-        isPublished: targetPublished,
-        updatedAt: new Date(),
-        publishedBy: authUser?.email || "admin",
-        publishedAt: targetPublished ? new Date() : null,
-      };
+      // Fetch matching marks to update term-specific JSON
+      const marksToUpdate = await prisma.mark.findMany({ where });
 
-      if (examType) {
-        updateSet[`${examType}.isPublished`] = targetPublished;
-      }
+      for (const m of marksToUpdate) {
+        const updateData = {
+          isPublished: targetPublished,
+          updatedAt: new Date(),
+        };
 
-      const updateDoc = {
-        $set: updateSet,
-      };
-
-      const result = await marksCollection.updateMany(filter, updateDoc);
-
-      // ২. ফলাফল প্রকাশ হলে শিক্ষার্থীদের রোল নম্বর মেধাভিত্তিক (মেধাস্থান) ডায়নামিকভাবে আপডেট করা
-      let rollsUpdatedCount = 0;
-      if (
-        targetPublished &&
-        Array.isArray(req.body.rollUpdates) &&
-        req.body.rollUpdates.length > 0
-      ) {
-        const validRollUpdates = req.body.rollUpdates.filter(
-          (u) =>
-            u &&
-            u.studentId &&
-            u.roll !== undefined &&
-            u.roll !== null &&
-            u.roll !== "",
-        );
-
-        if (validRollUpdates.length > 0) {
-          const studentBulkOps = validRollUpdates.map(
-            ({ studentId, roll }) => ({
-              updateOne: {
-                filter: { studentId: String(studentId) },
-                update: {
-                  $set: {
-                    roll: String(roll),
-                    "officeUse.rollNumber": String(roll),
-                    updatedAt: new Date(),
-                  },
-                },
-              },
-            }),
-          );
-
-          const admissionBulkOps = validRollUpdates.map(
-            ({ studentId, roll }) => ({
-              updateOne: {
-                filter: { studentId: String(studentId) },
-                update: {
-                  $set: {
-                    roll: String(roll),
-                    "officeUse.rollNumber": String(roll),
-                    updatedAt: new Date(),
-                  },
-                },
-              },
-            }),
-          );
-
-          const [studentBulkRes] = await Promise.all([
-            studentsCollection
-              .bulkWrite(studentBulkOps, { ordered: false })
-              .catch((err) => {
-                console.error(
-                  "Student bulkWrite error during result publish:",
-                  err,
-                );
-                return { modifiedCount: 0 };
-              }),
-            admissionCollection
-              .bulkWrite(admissionBulkOps, { ordered: false })
-              .catch((err) => {
-                console.error(
-                  "Admission bulkWrite error during result publish:",
-                  err,
-                );
-                return { modifiedCount: 0 };
-              }),
-          ]);
-
-          rollsUpdatedCount = studentBulkRes.modifiedCount || 0;
+        if (examType) {
+          const currentTermObj = typeof m[examType] === "object" && m[examType] !== null ? m[examType] : {};
+          updateData[examType] = {
+            ...currentTermObj,
+            isPublished: targetPublished,
+          };
         }
+
+        await prisma.mark.update({
+          where: { id: m.id },
+          data: updateData,
+        });
       }
 
       res.status(200).json({
         success: true,
-        message: `ফলাফল সফলভাবে ${
-          targetPublished ? "প্রকাশ" : "অপ্রকাশিত"
-        } করা হয়েছে।${
-          rollsUpdatedCount > 0
-            ? ` এবং ${rollsUpdatedCount} জন শিক্ষার্থীর রোল মেধাস্থান অনুযায়ী আপডেট করা হয়েছে।`
-            : ""
-        }`,
-        isPublished: targetPublished,
-        matchedCount: result.matchedCount,
-        modifiedCount: result.modifiedCount,
-        rollsUpdatedCount,
+        message: targetPublished
+          ? "ফলাফল সফলভাবে প্রকাশিত হয়েছে!"
+          : "ফলাফল অপ্রকাশিত করা হয়েছে।",
+        matchedCount: marksToUpdate.length,
+        modifiedCount: marksToUpdate.length,
       });
     } catch (error) {
-      console.error("Result publish toggle error:", error);
+      console.error("Publish toggle error:", error);
       res.status(500).json({
         success: false,
-        message: "ফলাফল স্ট্যাটাস পরিবর্তন করতে সমস্যা হয়েছে।",
+        message: "ফলাফল প্রকাশ স্ট্যাটাস আপডেট করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }
@@ -311,8 +232,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const currentExam = examType || term;
       const academicYear = sanitizeYear(year, "২০২৬");
 
-      const filter = {
-        year: { $regex: new RegExp(`^${academicYear}`) },
+      const where = {
+        year: { startsWith: academicYear },
       };
 
       if (
@@ -321,10 +242,10 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         studentClass !== "সকল" &&
         studentClass !== "সকল শ্রেণি"
       ) {
-        filter.class = studentClass;
+        where.class = studentClass;
       }
 
-      const sampleDoc = await marksCollection.findOne(filter);
+      const sampleDoc = await prisma.mark.findFirst({ where });
 
       let isPublished = false;
       if (sampleDoc) {
@@ -377,15 +298,15 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       }
 
       const cleanYear = sanitizeYear(year, "২০২৬");
-      const query = {
+      const where = {
         class: studentClass,
         subject: subject,
-        year: { $regex: new RegExp(`^${cleanYear}`) },
+        year: { startsWith: cleanYear },
       };
 
-      const marks = await marksCollection.find(query).toArray();
+      const rawMarks = await prisma.mark.findMany({ where });
+      const marks = serializeList(rawMarks);
 
-      // এই শ্রেণি ও বিষয়ের জন্য রেজাল্ট পাবলিশ স্ট্যাটাস যাচাই
       let isPublished = false;
       if (marks.length > 0) {
         isPublished = marks.some((m) => {
@@ -399,17 +320,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           return Boolean(m.isPublished);
         });
       } else {
-        // যদি এই বিষয়ের মার্কস এখনো এন্ট্রি না হয়ে থাকে, তবে ক্লাসের ওভারঅল বা অন্য বিষয়ের পাবলিশ স্ট্যাটাস চেক
-        const classFilter = {
-          class: studentClass,
-          year: { $regex: new RegExp(`^${cleanYear}`) },
-        };
-        if (currentExam) {
-          classFilter[`${currentExam}.isPublished`] = true;
-        } else {
-          classFilter.isPublished = true;
-        }
-        const publishedInClass = await marksCollection.findOne(classFilter);
+        const publishedInClass = await prisma.mark.findFirst({
+          where: {
+            class: studentClass,
+            year: { startsWith: cleanYear },
+            isPublished: true,
+          },
+        });
         if (publishedInClass) {
           isPublished = true;
         }
@@ -430,9 +347,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
   });
 
   /**
-   * ৩. নির্দিষ্ট ক্লাসের সকল শিক্ষার্থীর রেজাল্ট / মেরিট লিস্ট দেখার API (পেজিনেটেড)
+   * ৩. নির্দিষ্ট ক্লাসের সকল শিক্ষার্থীর রেজাল্ট / মেরিট লিস্ট দেখার API
    * Endpoint: GET /api/results/class
-   * Query Params: ?class=...&year=...&term=...&page=1&limit=20
    */
   router.get("/api/results/class", async (req, res) => {
     try {
@@ -455,41 +371,43 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const targetYear = sanitizeYear(year, "২০২৬");
 
-      // ১. ডায়নামিক ফিল্টার অবজেক্ট দিয়ে ওই ক্লাসের Approved এবং Active শিক্ষার্থীদের খুঁজে বের করা
-      const studentQuery = {
-        $or: [
-          { "divisionAcademy.class": className },
-          { "divisionHifz.class": className },
-          { "divisionPreHifz.class": className },
+      const studentWhere = {
+        status: { equals: "Approved", mode: "insensitive" },
+        activity: { equals: "active", mode: "insensitive" },
+        OR: [
+          { className: { equals: className, mode: "insensitive" } },
+          { previousClass: { equals: className, mode: "insensitive" } },
+          { divisionAcademy: { path: ["class"], equals: className } },
+          { divisionHifz: { path: ["class"], equals: className } },
+          { divisionPreHifz: { path: ["class"], equals: className } },
+          { officeUse: { path: ["recommendedClass"], equals: className } },
         ],
-        status: { $regex: /^approved$/i },
-        activity: "active",
       };
 
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
       const limitNum = Math.max(1, parseInt(limit, 10) || 20);
       const skip = (pageNum - 1) * limitNum;
 
-      const total = await studentsCollection.countDocuments(studentQuery);
+      const [total, rawStudents, rawMarksList] = await Promise.all([
+        prisma.student.count({ where: studentWhere }),
+        prisma.student.findMany({
+          where: studentWhere,
+          skip,
+          take: limitNum,
+          orderBy: [{ roll: "asc" }, { studentId: "asc" }],
+        }),
+        prisma.mark.findMany({
+          where: {
+            class: className,
+            year: { startsWith: targetYear },
+          },
+        }),
+      ]);
+
+      const students = serializeList(rawStudents);
+      const marksList = serializeList(rawMarksList);
       const totalPages = Math.ceil(total / limitNum) || 1;
 
-      const students = await studentsCollection
-        .find(studentQuery)
-        .sort({ roll: 1, studentId: 1 })
-        .collation({ locale: "en", numericOrdering: true })
-        .skip(skip)
-        .limit(limitNum)
-        .toArray();
-
-      // ২. marksCollection থেকে ওই ক্লাসের ও সেশনের সকল শিক্ষার্থীর মার্কস নিয়ে আসা
-      const marksList = await marksCollection
-        .find({
-          class: className,
-          year: { $regex: new RegExp(`^${targetYear}`) },
-        })
-        .toArray();
-
-      // ৩. পাবলিশ স্ট্যাটাস যাচাই
       let isPublished = false;
       if (marksList.length > 0) {
         isPublished = marksList.some((m) => {
@@ -504,9 +422,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      // ৪. Access Control: Before publishing (isPublished === false), ONLY Admins can view class-wise-result
-      const authUser = await getAuthUser(req);
-      const isAdmin = isAdminUser(authUser);
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      const isAdmin = isAdminUser ? isAdminUser(authUser) : false;
 
       if (!isPublished && !isAdmin) {
         return res.status(403).json({
@@ -522,17 +439,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      // studentId দিয়ে মার্কস গ্রুপ করা
       const marksByStudent = {};
       marksList.forEach((mark) => {
         const sId = String(mark.studentId);
-        if (!marksByStudent[sId]) {
-          marksByStudent[sId] = [];
-        }
+        if (!marksByStudent[sId]) marksByStudent[sId] = [];
         marksByStudent[sId].push(mark);
       });
 
-      // ৫. শিক্ষার্থীদের লিস্ট ও মার্কস মার্জ করে মেরিট শিট তৈরি করা
       const results = students.map((student) => {
         const sId = String(student.studentId);
         const studentMarks = deduplicateSubjectMarks(
@@ -558,7 +471,6 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         };
       });
 
-      // রোল নম্বর অনুযায়ী সর্ট করা
       results.sort((a, b) => {
         const rollA = parseInt(a.roll) || Infinity;
         const rollB = parseInt(b.roll) || Infinity;
@@ -587,8 +499,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
   });
 
   /**
-   * ফলাফল তালিকা এবং অনুসন্ধানের সাধারণ API (পেজিনেটেড)
-   * Endpoint: GET /api/results?class=...&year=...&term=...&subject=...&search=...&page=1&limit=20
+   * ফলাফল তালিকা এবং অনুসন্ধানের সাধারণ API
+   * Endpoint: GET /api/results
    */
   router.get("/api/results", async (req, res) => {
     try {
@@ -612,7 +524,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       if (year && year !== "all") {
         const cleanYear = sanitizeYear(year);
-        andClauses.push({ year: { $regex: new RegExp(`^${cleanYear}`) } });
+        andClauses.push({ year: { startsWith: cleanYear } });
       }
 
       if (subject && subject !== "all") {
@@ -620,34 +532,38 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       }
 
       if (studentId) {
-        andClauses.push({ studentId: studentId });
+        andClauses.push({ studentId: String(studentId) });
       }
 
-      if (search) {
+      if (search && search.trim()) {
+        const cleanSearch = search.trim();
         andClauses.push({
-          $or: [
-            { studentId: { $regex: search, $options: "i" } },
-            { subject: { $regex: search, $options: "i" } },
-            { teacher: { $regex: search, $options: "i" } },
+          OR: [
+            { studentId: { contains: cleanSearch, mode: "insensitive" } },
+            { subject: { contains: cleanSearch, mode: "insensitive" } },
+            { studentName: { contains: cleanSearch, mode: "insensitive" } },
           ],
         });
       }
 
-      const filter = andClauses.length > 0 ? { $and: andClauses } : {};
+      const where = andClauses.length > 0 ? { AND: andClauses } : {};
 
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
       const limitNum = Math.max(1, parseInt(limit, 10) || 20);
       const skip = (pageNum - 1) * limitNum;
 
-      const total = await marksCollection.countDocuments(filter);
-      const totalPages = Math.ceil(total / limitNum) || 1;
+      const [total, rawMarks] = await Promise.all([
+        prisma.mark.count({ where }),
+        prisma.mark.findMany({
+          where,
+          skip,
+          take: limitNum,
+          orderBy: [{ class: "asc" }, { studentId: "asc" }, { subject: "asc" }],
+        }),
+      ]);
 
-      const marks = await marksCollection
-        .find(filter)
-        .sort({ class: 1, studentId: 1, subject: 1 })
-        .skip(skip)
-        .limit(limitNum)
-        .toArray();
+      const marks = serializeList(rawMarks);
+      const totalPages = Math.ceil(total / limitNum) || 1;
 
       res.status(200).json({
         success: true,
@@ -672,7 +588,6 @@ function resultRoutes(collectionsOrApp, helpers, database) {
   /**
    * ৪. নির্দিষ্ট শিক্ষার্থীর রেজাল্ট / মার্কশিট দেখার API
    * Endpoint: GET /api/results/student/:studentId
-   * Query Params: ?year=...&term=...
    */
   router.get("/api/results/student/:studentId", async (req, res) => {
     try {
@@ -682,18 +597,11 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const targetYear = sanitizeYear(year, "২০২৬");
 
-      // studentId দিয়ে শিক্ষার্থী খোঁজা
-      let student = await studentsCollection.findOne({
-        studentId: String(studentId),
+      const student = await prisma.student.findFirst({
+        where: {
+          OR: [{ id: String(studentId) }, { studentId: String(studentId) }],
+        },
       });
-
-      // যদি studentsCollection-এ না থাকে, তবে admissions-এ approved স্ট্যাটাসসহ খোঁজা
-      if (!student) {
-        student = await admissionCollection.findOne({
-          studentId: String(studentId),
-          status: { $regex: /^approved$/i },
-        });
-      }
 
       if (!student) {
         return res.status(404).json({
@@ -704,18 +612,15 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const studentClass = getStudentClass(student);
 
-      // marksCollection থেকে মার্কস নিয়ে আসা
-      const rawMarksList = await marksCollection
-        .find({
-          studentId: String(studentId),
-          year: { $regex: new RegExp(`^${targetYear}`) },
-        })
-        .toArray();
+      const rawMarksList = await prisma.mark.findMany({
+        where: {
+          studentId: student.studentId,
+          year: { startsWith: targetYear },
+        },
+      });
 
-      // বিষয়ভিত্তিক ডুপ্লিকেট মার্কস ডিডুপ্লিকেশন (বর্তমান শ্রেণি ও সর্বশেষ আপডেট অগ্রাধিকার)
       const marksList = deduplicateSubjectMarks(rawMarksList, studentClass);
 
-      // পাবলিশ স্ট্যাটাস যাচাই
       let isPublished = false;
       if (marksList.length > 0) {
         isPublished = marksList.some((m) => {
@@ -730,10 +635,9 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const authUser = await getAuthUser(req);
-      const isAdmin = isAdminUser(authUser);
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      const isAdmin = isAdminUser ? isAdminUser(authUser) : false;
 
-      // Access Control: When isPublished === false, non-admin users cannot access results
       if (!isPublished && !isAdmin) {
         return res.status(403).json({
           success: false,
@@ -750,33 +654,32 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         isPublished: item.isPublished,
       }));
 
-      // মোট নম্বর (Total Marks) এর ভিত্তিতে ক্লাসের মেধাস্থান (Merit Position) হিসাব করা
       let meritPosition = "-";
       try {
         if (studentClass && studentClass !== "N/A") {
-          const classStudentQuery = {
-            $or: [
-              { "divisionAcademy.class": studentClass },
-              { "divisionHifz.class": studentClass },
-              { "divisionPreHifz.class": studentClass },
-              { "officeUse.recommendedClass": studentClass },
-              { class: studentClass },
+          const classStudentWhere = {
+            status: { equals: "Approved", mode: "insensitive" },
+            activity: { equals: "active", mode: "insensitive" },
+            OR: [
+              { className: { equals: studentClass, mode: "insensitive" } },
+              { previousClass: { equals: studentClass, mode: "insensitive" } },
+              { divisionAcademy: { path: ["class"], equals: studentClass } },
+              { divisionHifz: { path: ["class"], equals: studentClass } },
+              { divisionPreHifz: { path: ["class"], equals: studentClass } },
+              { officeUse: { path: ["recommendedClass"], equals: studentClass } },
             ],
-            status: { $regex: /^approved$/i },
-            activity: "active",
           };
 
           const [allClassStudents, allClassMarks] = await Promise.all([
-            studentsCollection.find(classStudentQuery).toArray(),
-            marksCollection
-              .find({
+            prisma.student.findMany({ where: classStudentWhere }),
+            prisma.mark.findMany({
+              where: {
                 class: studentClass,
-                year: { $regex: new RegExp(`^${targetYear}`) },
-              })
-              .toArray(),
+                year: { startsWith: targetYear },
+              },
+            }),
           ]);
 
-          // মার্কস গ্রুপ করা studentId দিয়ে
           const marksByStudent = {};
           allClassMarks.forEach((m) => {
             const sid = String(m.studentId);
@@ -785,8 +688,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           });
 
           const getSubjectPoint = (mark) => {
-            const num =
-              typeof mark === "number" ? mark : parseFloat(mark) || 0;
+            const num = typeof mark === "number" ? mark : parseFloat(mark) || 0;
             if (num >= 80) return 5.0;
             if (num >= 70) return 4.0;
             if (num >= 60) return 3.0;
@@ -832,16 +734,16 @@ function resultRoutes(collectionsOrApp, helpers, database) {
               }
 
               const isAbsent =
-                Boolean(termData.isAbsent) ||
-                termData.exam === "A" ||
-                termData.exam === "ABS" ||
-                termData.exam === "অনুঃ" ||
-                termData.ct === "A" ||
-                termData.ct === "ABS" ||
-                termData.ct === "অনুঃ";
+                Boolean(termData?.isAbsent) ||
+                termData?.exam === "A" ||
+                termData?.exam === "ABS" ||
+                termData?.exam === "অনুঃ" ||
+                termData?.ct === "A" ||
+                termData?.ct === "ABS" ||
+                termData?.ct === "অনুঃ";
 
-              const ct = parseFloat(termData.ct) || 0;
-              const exam = parseFloat(termData.exam) || 0;
+              const ct = parseFloat(termData?.ct) || 0;
+              const exam = parseFloat(termData?.exam) || 0;
               const total = isAbsent ? 0 : ct + exam;
 
               if (isAbsent) {
@@ -880,25 +782,18 @@ function resultRoutes(collectionsOrApp, helpers, database) {
             });
           });
 
-          // ১. শুধুমাত্র উত্তীর্ণ শিক্ষার্থীদের মোট নম্বর (Total Marks) অনুযায়ী সাজানো
           const passedStudents = studentCalculations
             .filter((sc) => sc.isPassed)
             .sort((a, b) => {
-              // ১ম ধাপ: মোট নম্বর (অবতরণ ক্রম)
               const markDiff = b.totalMarks - a.totalMarks;
               if (markDiff !== 0) return markDiff;
-
-              // টাই-ব্রেকিং ১: GPA (অবতরণ ক্রম)
               const gpaDiff = b.gpa - a.gpa;
               if (Math.abs(gpaDiff) > 0.001) return gpaDiff;
-
-              // টাই-ব্রেকিং ২: পূর্ববর্তী রোল (আরোহণ ক্রম)
               const rollA = parseInt(a.roll, 10) || 999999;
               const rollB = parseInt(b.roll, 10) || 999999;
               return rollA - rollB;
             });
 
-          // ২. মেধাস্থান নির্ধারণ (টাই হলে একই মোট নম্বরে একই মেধাস্থান)
           const meritRankMap = new Map();
           passedStudents.forEach((st, idx) => {
             if (idx > 0) {
@@ -935,11 +830,10 @@ function resultRoutes(collectionsOrApp, helpers, database) {
             student.studentNameBangla || student.studentNameEnglish || "N/A",
           studentId: student.studentId,
           class: studentClass,
-          roll: student.roll || student.officeUse?.rollNumber || "N/A",
-          fatherNameBangla:
-            student.fatherNameBangla || student.guardianName || "",
-          currentAddress: student.currentAddress || {},
-          studentImage: student.studentImage || student.profilePhoto || "",
+          roll: student.roll || "N/A",
+          fatherNameBangla: student.fatherNameBangla || "",
+          currentAddress: typeof student.currentAddress === "object" ? student.currentAddress : {},
+          studentImage: student.studentImage || "",
         },
         results: results,
       });
@@ -982,23 +876,20 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const academicYear = sanitizeYear(year, "২০২৬");
 
-      // অথেনটিকেশন ও টিচার ক্রেডেনশিয়াল নির্ধারণ
-      const authUser = await getAuthUser(req);
-      const isAdmin = isAdminUser(authUser);
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      const isAdmin = isAdminUser ? isAdminUser(authUser) : false;
       const teacherEmail =
         authUser?.email ||
         req.body.teacher ||
         req.body.teacherEmail ||
         "unknown";
 
-      // Locking Logic:
-      // If isPublished === true:
-      // - For Non-Admin teachers/users, backend API for result input/upsert MUST reject non-admin attempts.
-      // - Admin Privilege: Admins CAN STILL edit/update input fields even after publication.
-      const existingPublishedDoc = await marksCollection.findOne({
-        class: studentClass,
-        year: { $regex: new RegExp(`^${academicYear}`) },
-        $or: [{ [`${examType}.isPublished`]: true }, { isPublished: true }],
+      const existingPublishedDoc = await prisma.mark.findFirst({
+        where: {
+          class: studentClass,
+          year: { startsWith: academicYear },
+          isPublished: true,
+        },
       });
 
       if (existingPublishedDoc && !isAdmin) {
@@ -1009,10 +900,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      // 'A' বা 'Abs' হলে স্ট্রিং হিসেবে রাখবে, সংখ্যা হলে Float করবে, খালি হলে null করবে
       const parseMark = (mark) => {
         if (mark === "" || mark === null || mark === undefined) return null;
-
         if (
           typeof mark === "string" &&
           (mark.trim().toUpperCase() === "A" ||
@@ -1020,62 +909,79 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         ) {
           return mark.trim().toUpperCase();
         }
-
         const parsed = parseFloat(mark);
         return !isNaN(parsed) ? parsed : null;
       };
 
-      const operations = marksData.map((student) => {
+      for (const student of marksData) {
         const { studentId, studentName, roll, ctMark, examMark } = student;
+        if (!studentId) continue;
 
-        const filter = {
-          studentId: String(studentId),
-          subject: subject,
-          year: academicYear,
-        };
-
+        const sId = String(studentId);
         const ctVal = parseMark(ctMark);
         const examVal = parseMark(examMark);
 
-        const updateField = {};
-        updateField[`${examType}.ct`] = ctVal;
-        updateField[`${examType}.exam`] = examVal;
-
-        return {
-          updateOne: {
-            filter: filter,
-            update: {
-              $set: {
-                class: studentClass,
-                studentName: studentName || "N/A",
-                roll: roll || "N/A",
-                teacher: teacherEmail,
-                updatedAt: new Date(),
-                ...updateField,
-              },
-              $setOnInsert: {
-                createdAt: new Date(),
-                isPublished: false,
-                [`${examType}.isPublished`]: false,
-              },
+        const existingMark = await prisma.mark.findUnique({
+          where: {
+            studentId_year_subject: {
+              studentId: sId,
+              year: academicYear,
+              subject: subject,
             },
-            upsert: true,
           },
-        };
-      });
+        });
 
-      const result = await marksCollection.bulkWrite(operations);
+        const termData = existingMark && typeof existingMark[examType] === "object" && existingMark[examType] !== null
+          ? existingMark[examType]
+          : {};
+
+        const updatedTermData = {
+          ...termData,
+          ct: ctVal,
+          exam: examVal,
+        };
+
+        await prisma.mark.upsert({
+          where: {
+            studentId_year_subject: {
+              studentId: sId,
+              year: academicYear,
+              subject: subject,
+            },
+          },
+          create: {
+            studentId: sId,
+            studentName: studentName || "N/A",
+            roll: roll ? String(roll) : "N/A",
+            class: studentClass,
+            subject: subject,
+            year: academicYear,
+            teacherEmail: teacherEmail,
+            updatedBy: teacherEmail,
+            [examType]: updatedTermData,
+          },
+          update: {
+            studentName: studentName || undefined,
+            roll: roll ? String(roll) : undefined,
+            class: studentClass,
+            teacherEmail: teacherEmail,
+            updatedBy: teacherEmail,
+            updatedAt: new Date(),
+            [examType]: updatedTermData,
+          },
+        });
+      }
 
       res.status(200).json({
         success: true,
-        message: "সকল শিক্ষার্থীর মার্কস সফলভাবে সংরক্ষণ ও আপডেট করা হয়েছে।",
-        data: result,
+        message: "মার্কস সফলভাবে সংরক্ষিত ও আপডেট করা হয়েছে!",
       });
     } catch (error) {
-      console.error("Save Marks Error:", error);
+      console.error("Marks Input Error:", error);
       res.status(500).json({
         success: false,
         message: "মার্কস সংরক্ষণ করতে সার্ভারে সমস্যা হয়েছে।",
+        error: error.message,
       });
     }
   });

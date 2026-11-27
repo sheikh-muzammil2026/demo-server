@@ -1,15 +1,10 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList, sanitizeYear } = require("../utils/prismaHelpers");
 
 function admitCardRoutes(collections, helpers) {
   const router = express.Router();
-  const {
-    studentsCollection,
-    routinesCollection,
-    seatPlansCollection,
-    settingsCollection,
-  } = collections;
-  const { sanitizeYear } = helpers;
+  const prisma = defaultPrisma;
 
   /**
    * পরীক্ষার নামের তালিকা পাওয়ার API
@@ -17,10 +12,14 @@ function admitCardRoutes(collections, helpers) {
    */
   router.get("/api/admit-cards/exams", async (req, res) => {
     try {
-      const examTitles = await routinesCollection.distinct("examTitle");
+      const routineList = await prisma.routine.findMany({
+        select: { examTitle: true },
+        distinct: ["examTitle"],
+      });
+      const titles = routineList.map((r) => r.examTitle).filter(Boolean);
       res.status(200).json({
         success: true,
-        data: examTitles.filter(Boolean),
+        data: titles,
       });
     } catch (error) {
       console.error("Fetch Exam Titles Error:", error);
@@ -62,50 +61,43 @@ function admitCardRoutes(collections, helpers) {
       }
 
       // ১. স্টুডেন্টদের তথ্য খোঁজা
-      const objectIds = ids
-        .map((id) => {
-          try {
-            return new ObjectId(id);
-          } catch (e) {
-            return null;
-          }
-        })
-        .filter(Boolean);
-
-      const students = await studentsCollection
-        .find({
-          $or: [{ _id: { $in: objectIds } }, { studentId: { $in: ids } }],
+      const students = await prisma.student.findMany({
+        where: {
+          OR: [{ id: { in: ids } }, { studentId: { in: ids } }],
           activity: "active",
-        })
-        .sort({ roll: 1, studentId: 1 })
-        .collation({ locale: "en", numericOrdering: true })
-        .toArray();
+        },
+        orderBy: [{ roll: "asc" }, { studentId: "asc" }],
+      });
 
       // ২. রুটিন খোঁজা
-      const routines = await routinesCollection
-        .find({ examTitle: examName })
-        .toArray();
+      const routines = await prisma.routine.findMany({
+        where: {
+          examTitle: { equals: examName, mode: "insensitive" },
+        },
+      });
 
       // ৩. সিট প্ল্যান খোঁজা
       const studentIdCodes = students.map((s) => s.studentId).filter(Boolean);
-      const studentMongoIds = students.map((s) => s._id.toString());
-      const seatPlans = await seatPlansCollection
-        .find({
-          $or: [
-            { studentId: { $in: studentIdCodes } },
-            { studentId: { $in: studentMongoIds } },
+      const studentIdsList = students.map((s) => s.id);
+      const seatPlans = await prisma.seatPlan.findMany({
+        where: {
+          OR: [
+            { studentId: { in: studentIdCodes } },
+            { studentId: { in: studentIdsList } },
           ],
-        })
-        .toArray();
-
-      // ৪. এডমিট কার্ড সেটিংস খোঁজা (ডাটাবেস থেকে ডায়নামিকলি লোড করা)
-      let admitCardSettings = await settingsCollection.findOne({
-        type: "admit_card_settings",
+        },
       });
-      if (!admitCardSettings) {
+
+      // ৪. এডমিট কার্ড সেটিংস খোঁজা
+      let settingRecord = await prisma.setting.findUnique({
+        where: { type: "admit_card_settings" },
+      });
+
+      let admitCardSettings;
+      if (!settingRecord || !settingRecord.data) {
         admitCardSettings = {
           type: "admit_card_settings",
-          examCenter: "আস সালাম আইডিয়াল মাদরাসাহ,হবিগঞ্জ",
+          examCenter: "আস সালাম আইডিয়াল মাদরাসাহ, হবিগঞ্জ",
           instructions: [
             "পরীক্ষা শুরু হওয়ার ২০ মিনিট পূর্বে পরীক্ষা কক্ষে প্রবেশ করে নিজ আসনে বসতে হবে",
             "এডমিট কার্ড, আইডি কার্ড সাথে নিয়ে আসতে হবে",
@@ -117,35 +109,47 @@ function admitCardRoutes(collections, helpers) {
             controller: "/principle's_signature.jpg",
           },
         };
-        await settingsCollection.insertOne(admitCardSettings);
+        await prisma.setting.upsert({
+          where: { type: "admit_card_settings" },
+          create: {
+            type: "admit_card_settings",
+            data: admitCardSettings,
+          },
+          update: {},
+        }).catch(() => {});
+      } else {
+        admitCardSettings = settingRecord.data;
       }
 
       // ৫. প্রত্যেক স্টুডেন্টের জন্য এডমিট কার্ডের ডাটা সাজানো
       const admitCards = students.map((student) => {
-        // স্টুডেন্টের একটিভ বিভাগ ও শ্রেণি বের করা
         let divisionKey = "none";
         let divisionName = "অন্যান্য";
         let className = "N/A";
         let academyType = "";
 
-        if (student.divisionPreHifz?.active) {
+        const preHifz = typeof student.divisionPreHifz === "object" ? student.divisionPreHifz : {};
+        const hifz = typeof student.divisionHifz === "object" ? student.divisionHifz : {};
+        const academy = typeof student.divisionAcademy === "object" ? student.divisionAcademy : {};
+        const officeUse = typeof student.officeUse === "object" ? student.officeUse : {};
+
+        if (preHifz?.active) {
           divisionKey = "preHifz";
           divisionName = "প্রি-হিফজ";
-          className = student.divisionPreHifz.class || "N/A";
-        } else if (student.divisionHifz?.active) {
+          className = preHifz.class || "N/A";
+        } else if (hifz?.active) {
           divisionKey = "hifz";
           divisionName = "হিফজ";
-          className = student.divisionHifz.class || "N/A";
-        } else if (student.divisionAcademy?.active) {
+          className = hifz.class || "N/A";
+        } else if (academy?.active) {
           divisionKey = "academy";
           divisionName = "একাডেমিক";
-          className = student.divisionAcademy.class || "N/A";
-          academyType = student.divisionAcademy.academyType || "";
+          className = academy.class || "N/A";
+          academyType = academy.academyType || "";
         } else {
-          className = student.officeUse?.recommendedClass || "N/A";
+          className = officeUse?.recommendedClass || student.className || "N/A";
         }
 
-        // সংশ্লিষ্ট রুটিন খোঁজা (বিভাগ অনুযায়ী বা generic)
         const routine =
           routines.find(
             (r) => r.division === divisionKey || r.division === "all",
@@ -182,15 +186,19 @@ function admitCardRoutes(collections, helpers) {
           }
         }
 
-        // সিট প্ল্যান খোঁজা
         const seatPlan = seatPlans.find(
           (sp) =>
             sp.studentId === student.studentId ||
-            sp.studentId === student._id.toString(),
+            sp.studentId === student.id,
         );
 
+        const currentAddr = typeof student.currentAddress === "object" ? student.currentAddress : {};
+        const permAddr = typeof student.permanentAddress === "object" ? student.permanentAddress : {};
+        const studentSeatPlan = typeof student.seatPlan === "object" ? student.seatPlan : {};
+
         return {
-          _id: student._id,
+          _id: student.id,
+          id: student.id,
           studentId: student.studentId,
           roll: student.roll || seatPlan?.roll || "N/A",
           studentNameBangla:
@@ -199,31 +207,24 @@ function admitCardRoutes(collections, helpers) {
           fatherNameBangla:
             student.fatherNameBangla || student.fatherNameEnglish || "N/A",
           fatherNameEnglish: student.fatherNameEnglish || "N/A",
-          studentImage: student.studentImage || student.photoUrl || "",
-          photoUrl: student.photoUrl || student.studentImage || "",
+          studentImage: student.studentImage || "",
+          photoUrl: student.studentImage || "",
           sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
           divisionName,
           divisionKey,
           className,
           academyType,
-          upazila:
-            student.currentAddress?.thana ||
-            student.permanentAddress?.thana ||
-            "N/A",
-          district:
-            student.currentAddress?.district ||
-            student.permanentAddress?.district ||
-            "N/A",
+          upazila: currentAddr?.thana || permAddr?.thana || "N/A",
+          district: currentAddr?.district || permAddr?.district || "N/A",
           hallNo:
             seatPlan?.room ||
             seatPlan?.building ||
-            student.seatPlan?.hallNo ||
-            student.hallNo ||
+            seatPlan?.hallNo ||
+            studentSeatPlan?.hallNo ||
             "১",
           seatNo:
             seatPlan?.seatNo ||
-            student.seatPlan?.seatNo ||
-            student.seatNo ||
+            studentSeatPlan?.seatNo ||
             "১",
           examName,
           examTime:
@@ -266,16 +267,11 @@ function admitCardRoutes(collections, helpers) {
         });
       }
 
-      let student;
-      try {
-        student = await studentsCollection.findOne({ _id: new ObjectId(id) });
-      } catch (e) {
-        // ignore and try studentId
-      }
-
-      if (!student) {
-        student = await studentsCollection.findOne({ studentId: id });
-      }
+      const student = await prisma.student.findFirst({
+        where: {
+          OR: [{ id: String(id) }, { studentId: String(id) }],
+        },
+      });
 
       if (!student) {
         return res.status(404).json({
@@ -284,21 +280,25 @@ function admitCardRoutes(collections, helpers) {
         });
       }
 
-      const routines = await routinesCollection
-        .find({ examTitle: examName })
-        .toArray();
-
-      const seatPlan = await seatPlansCollection.findOne({
-        $or: [
-          { studentId: student.studentId },
-          { studentId: student._id.toString() },
-        ],
+      const routines = await prisma.routine.findMany({
+        where: { examTitle: { equals: examName, mode: "insensitive" } },
       });
 
-      let admitCardSettings = await settingsCollection.findOne({
-        type: "admit_card_settings",
+      const seatPlan = await prisma.seatPlan.findFirst({
+        where: {
+          OR: [
+            { studentId: student.studentId },
+            { studentId: student.id },
+          ],
+        },
       });
-      if (!admitCardSettings) {
+
+      let settingRecord = await prisma.setting.findUnique({
+        where: { type: "admit_card_settings" },
+      });
+
+      let admitCardSettings;
+      if (!settingRecord || !settingRecord.data) {
         admitCardSettings = {
           type: "admit_card_settings",
           examCenter: "আল-সালাম আইডিয়াল মাদরাসাহ, হবিগঞ্জ",
@@ -313,7 +313,8 @@ function admitCardRoutes(collections, helpers) {
             controller: "/principle's_signature.jpg",
           },
         };
-        await settingsCollection.insertOne(admitCardSettings);
+      } else {
+        admitCardSettings = settingRecord.data;
       }
 
       let divisionKey = "none";
@@ -321,21 +322,26 @@ function admitCardRoutes(collections, helpers) {
       let className = "N/A";
       let academyType = "";
 
-      if (student.divisionPreHifz?.active) {
+      const preHifz = typeof student.divisionPreHifz === "object" ? student.divisionPreHifz : {};
+      const hifz = typeof student.divisionHifz === "object" ? student.divisionHifz : {};
+      const academy = typeof student.divisionAcademy === "object" ? student.divisionAcademy : {};
+      const officeUse = typeof student.officeUse === "object" ? student.officeUse : {};
+
+      if (preHifz?.active) {
         divisionKey = "preHifz";
         divisionName = "প্রি-হিফজ";
-        className = student.divisionPreHifz.class || "N/A";
-      } else if (student.divisionHifz?.active) {
+        className = preHifz.class || "N/A";
+      } else if (hifz?.active) {
         divisionKey = "hifz";
         divisionName = "হিফজ";
-        className = student.divisionHifz.class || "N/A";
-      } else if (student.divisionAcademy?.active) {
+        className = hifz.class || "N/A";
+      } else if (academy?.active) {
         divisionKey = "academy";
         divisionName = "একাডেমিক";
-        className = student.divisionAcademy.class || "N/A";
-        academyType = student.divisionAcademy.academyType || "";
+        className = academy.class || "N/A";
+        academyType = academy.academyType || "";
       } else {
-        className = student.officeUse?.recommendedClass || "N/A";
+        className = officeUse?.recommendedClass || student.className || "N/A";
       }
 
       const routine =
@@ -374,11 +380,16 @@ function admitCardRoutes(collections, helpers) {
         }
       }
 
+      const currentAddr = typeof student.currentAddress === "object" ? student.currentAddress : {};
+      const permAddr = typeof student.permanentAddress === "object" ? student.permanentAddress : {};
+      const studentSeatPlan = typeof student.seatPlan === "object" ? student.seatPlan : {};
+
       const admitCard = {
-        _id: student._id,
+        _id: student.id,
+        id: student.id,
         studentId: student.studentId,
         roll:
-          student.officeUse?.rollNumber ||
+          officeUse?.rollNumber ||
           student.roll ||
           seatPlan?.roll ||
           "N/A",
@@ -388,44 +399,35 @@ function admitCardRoutes(collections, helpers) {
         fatherNameBangla:
           student.fatherNameBangla || student.fatherNameEnglish || "N/A",
         fatherNameEnglish: student.fatherNameEnglish || "N/A",
-        studentImage: student.studentImage || student.photoUrl || "",
-        photoUrl: student.photoUrl || student.studentImage || "",
+        studentImage: student.studentImage || "",
+        photoUrl: student.studentImage || "",
         sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
         divisionName,
         divisionKey,
         className,
         academyType,
-        upazila:
-          student.currentAddress?.thana ||
-          student.permanentAddress?.thana ||
-          "হবিগঞ্জ সদর",
-        district:
-          student.currentAddress?.district ||
-          student.permanentAddress?.district ||
-          "হবিগঞ্জ",
+        upazila: currentAddr?.thana || permAddr?.thana || "N/A",
+        district: currentAddr?.district || permAddr?.district || "N/A",
         hallNo:
           seatPlan?.room ||
           seatPlan?.building ||
-          student.seatPlan?.hallNo ||
-          student.hallNo ||
+          seatPlan?.hallNo ||
+          studentSeatPlan?.hallNo ||
           "১",
         seatNo:
           seatPlan?.seatNo ||
-          student.seatPlan?.seatNo ||
-          student.seatNo ||
+          studentSeatPlan?.seatNo ||
           "১",
         examName,
-        examTime: routine?.note || "সকাল ৯:০০ টা হইতে দুপুর ১২:০০ টা পর্যন্ত",
+        examTime:
+          routine?.note || "সকাল ৯:০০ টা হইতে দুপুর ১২:০০ টা পর্যন্ত",
         examCenter: admitCardSettings.examCenter,
         routine: routineList.length > 0 ? routineList : null,
         instructions: admitCardSettings.instructions,
         signatures: admitCardSettings.signatures,
       };
 
-      res.status(200).json({
-        success: true,
-        data: admitCard,
-      });
+      res.status(200).json({ success: true, data: admitCard });
     } catch (error) {
       console.error("Fetch Single Admit Card Error:", error);
       res.status(500).json({

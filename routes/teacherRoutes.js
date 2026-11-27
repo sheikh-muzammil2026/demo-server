@@ -1,5 +1,4 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
 const {
   isWithinMadrasaGeofence,
   getDhakaTime,
@@ -557,8 +556,8 @@ function teacherRoutes(collections) {
       const shiftRules = getTeacherShiftRules(category);
       const currentShiftRule = (shiftRules && shiftId) ? shiftRules[shiftId] : null;
 
-      const { dateStr } = getDhakaTime();
       const now = new Date();
+      const { dateStr } = getDhakaTime(now);
 
       let checkInStatus = "On Time";
       if (isMultiShift && shiftId) {
@@ -778,8 +777,8 @@ function teacherRoutes(collections) {
       const shiftRules = getTeacherShiftRules(category);
       const currentShiftRule = (shiftRules && shiftId) ? shiftRules[shiftId] : null;
 
-      const { dateStr } = getDhakaTime();
       const now = new Date();
+      const { dateStr } = getDhakaTime(now);
 
       let checkOutStatus = "On Time";
       if (isMultiShift && shiftId) {
@@ -1497,16 +1496,7 @@ function teacherRoutes(collections) {
         });
       }
 
-      let filter = {};
-      if (ObjectId.isValid(targetId)) {
-        try {
-          filter = { $or: [{ _id: new ObjectId(targetId) }, { _id: targetId }] };
-        } catch {
-          filter = { _id: targetId };
-        }
-      } else {
-        filter = { _id: targetId };
-      }
+      const filter = { $or: [{ _id: String(targetId) }, { id: String(targetId) }] };
 
       delete updateFields._id;
       delete updateFields.id;
@@ -1518,9 +1508,9 @@ function teacherRoutes(collections) {
 
       if (result.matchedCount === 0) {
         let userDoc = null;
-        if (usersCollection && ObjectId.isValid(targetId)) {
+        if (usersCollection) {
           userDoc = await usersCollection
-            .findOne({ _id: new ObjectId(targetId) })
+            .findOne({ _id: String(targetId) })
             .catch(() => null);
         }
         if (userDoc && userDoc.email) {

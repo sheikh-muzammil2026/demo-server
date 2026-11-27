@@ -1,26 +1,42 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList } = require("../utils/prismaHelpers");
+const { requireAdmin } = require("../middleware/authMiddleware");
 
-function galleryRoutes(collections) {
+function galleryRoutes(collections, authHelpers = {}) {
   const router = express.Router();
-  const { galleryCollection } = collections;
+  const prisma = defaultPrisma;
+  const adminOnly = requireAdmin(authHelpers.getAuthUser || (async () => null));
 
   /**
-   * গ্যালারিতে ছবি/ভিডিও আপলোড করার API
+   * গ্যালারিতে ছবি/ভিডিও আপলোড করার API (শুধুমাত্র অ্যাডমিন)
    * Endpoint: POST /api/gallery
    */
-  router.post("/api/gallery", async (req, res) => {
+  router.post("/api/gallery", adminOnly, async (req, res) => {
     try {
-      const newItem = req.body;
-      newItem.createdAt = new Date();
+      const { title, type, url, src, caption } = req.body;
+      const mediaUrl = url || src || "";
+      const mediaType = (type || "photo").toLowerCase();
 
-      const result = await galleryCollection.insertOne(newItem);
+      const created = await prisma.galleryItem.create({
+        data: {
+          title: title || "",
+          type: mediaType,
+          url: mediaUrl,
+          caption: caption || "",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+
       res.status(201).json({
         success: true,
         message: "আইটেমটি গ্যালারিতে সফলভাবে যোগ করা হয়েছে!",
-        insertedId: result.insertedId,
+        insertedId: created.id,
+        item: serializeDoc(created),
       });
     } catch (error) {
+      console.error("Gallery create error:", error);
       res
         .status(500)
         .json({ success: false, message: "সার্ভারে সমস্যা হয়েছে।" });
@@ -33,15 +49,17 @@ function galleryRoutes(collections) {
    */
   router.get("/api/gallery", async (req, res) => {
     try {
-      const items = await galleryCollection
-        .find({})
-        .sort({ createdAt: -1 })
-        .toArray();
-      const photos = items.filter((item) => item.type === "photo");
-      const videos = items.filter((item) => item.type === "video");
+      const items = await prisma.galleryItem.findMany({
+        orderBy: { createdAt: "desc" },
+      });
+
+      const serializedItems = serializeList(items);
+      const photos = serializedItems.filter((item) => item.type === "photo");
+      const videos = serializedItems.filter((item) => item.type === "video");
 
       res.json({ success: true, photos, videos });
     } catch (error) {
+      console.error("Gallery get error:", error);
       res
         .status(500)
         .json({ success: false, message: "ডাটা আনা সম্ভব হয়নি।" });
@@ -49,33 +67,38 @@ function galleryRoutes(collections) {
   });
 
   /**
-   * গ্যালারি থেকে আইটেম মুছে ফেলার API
+   * গ্যালারি থেকে আইটেম মুছে ফেলার API (শুধুমাত্র অ্যাডমিন)
    * Endpoint: DELETE /api/gallery/:id
    */
-  router.delete("/api/gallery/:id", async (req, res) => {
+  router.delete("/api/gallery/:id", adminOnly, async (req, res) => {
     try {
-      const id = req.params.id;
-      if (!ObjectId.isValid(id)) {
+      const id = String(req.params.id);
+      if (!id || !id.trim()) {
         return res
           .status(400)
           .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
       }
 
-      const result = await galleryCollection.deleteOne({
-        _id: new ObjectId(id),
+      const existing = await prisma.galleryItem.findUnique({
+        where: { id: id.trim() },
       });
 
-      if (result.deletedCount === 1) {
-        res.json({
-          success: true,
-          message: "মিডিয়াটি সফলভাবে মুছে ফেলা হয়েছে।",
-        });
-      } else {
-        res
+      if (!existing) {
+        return res
           .status(404)
           .json({ success: false, message: "আইটেমটি খুঁজে পাওয়া যায়নি।" });
       }
+
+      await prisma.galleryItem.delete({
+        where: { id: existing.id },
+      });
+
+      res.json({
+        success: true,
+        message: "মিডিয়াটি সফলভাবে মুছে ফেলা হয়েছে।",
+      });
     } catch (error) {
+      console.error("Gallery delete error:", error);
       res
         .status(500)
         .json({ success: false, message: "সার্ভারে সমস্যা হয়েছে।" });

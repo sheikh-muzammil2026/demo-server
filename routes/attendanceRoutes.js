@@ -1,9 +1,10 @@
 const express = require("express");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList, sanitizeYear } = require("../utils/prismaHelpers");
 
 function attendanceRoutes(collections, helpers) {
   const router = express.Router();
-  const { studentAttendanceCollection } = collections;
-  const { sanitizeYear } = helpers;
+  const prisma = defaultPrisma;
 
   /**
    * ১. শ্রেণিভিত্তিক দৈনিক হাজিরা সেভ অথবা আপডেট করা (POST/PUT)
@@ -29,7 +30,6 @@ function attendanceRoutes(collections, helpers) {
 
       const cleanSessionYear = sanitizeYear(sessionYear, "২০২৬");
 
-      // পরিসংখ্যান গণনা
       let presentCount = 0;
       let absentCount = 0;
       let lateCount = 0;
@@ -44,49 +44,52 @@ function attendanceRoutes(collections, helpers) {
           studentId: r.studentId || "",
           studentName: r.studentName || "",
           roll: r.roll || "",
-          status: status, // "present" | "absent" | "late"
+          status: status,
           remarks: r.remarks || "",
-          updatedAt: new Date(),
+          updatedAt: new Date().toISOString(),
         };
       });
 
-      const filter = {
-        date,
-        className,
-        sessionYear: cleanSessionYear,
-      };
+      const totalStudents = sanitizedRecords.length;
+      const attendanceRate = totalStudents > 0
+        ? Math.round(((presentCount + lateCount) / totalStudents) * 100)
+        : 0;
 
-      const updateDoc = {
-        $set: {
+      await prisma.studentAttendance.upsert({
+        where: {
+          date_className_sessionYear: {
+            date,
+            className,
+            sessionYear: cleanSessionYear,
+          },
+        },
+        create: {
           date,
           className,
           sessionYear: cleanSessionYear,
           division: division || "সাধারণ",
           records: sanitizedRecords,
-          totalStudents: sanitizedRecords.length,
+          totalStudents,
           presentCount,
           absentCount,
           lateCount,
-          attendanceRate:
-            sanitizedRecords.length > 0
-              ? Math.round(
-                  ((presentCount + lateCount) / sanitizedRecords.length) *
-                    100,
-                )
-              : 0,
+          attendanceRate,
+          recordedBy: recordedBy || "admin",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        update: {
+          division: division || "সাধারণ",
+          records: sanitizedRecords,
+          totalStudents,
+          presentCount,
+          absentCount,
+          lateCount,
+          attendanceRate,
           recordedBy: recordedBy || "admin",
           updatedAt: new Date(),
         },
-        $setOnInsert: {
-          createdAt: new Date(),
-        },
-      };
-
-      const result = await studentAttendanceCollection.updateOne(
-        filter,
-        updateDoc,
-        { upsert: true },
-      );
+      });
 
       res.status(200).json({
         success: true,
@@ -97,7 +100,7 @@ function attendanceRoutes(collections, helpers) {
           presentCount,
           absentCount,
           lateCount,
-          totalStudents: sanitizedRecords.length,
+          totalStudents,
         },
       });
     } catch (error) {
@@ -127,15 +130,17 @@ function attendanceRoutes(collections, helpers) {
 
       const cleanSessionYear = sanitizeYear(sessionYear, "২০২৬");
 
-      const attendance = await studentAttendanceCollection.findOne({
-        date,
-        className,
-        sessionYear: { $regex: new RegExp(`^${cleanSessionYear}`) },
+      const attendance = await prisma.studentAttendance.findFirst({
+        where: {
+          date: String(date),
+          className: String(className),
+          sessionYear: { startsWith: cleanSessionYear },
+        },
       });
 
       res.status(200).json({
         success: true,
-        data: attendance || null,
+        data: attendance ? serializeDoc(attendance) : null,
       });
     } catch (error) {
       console.error("Fetch Student Attendance Error:", error);
@@ -155,27 +160,35 @@ function attendanceRoutes(collections, helpers) {
     try {
       const { class: className, sessionYear, startDate, endDate } = req.query;
 
-      const filter = {};
+      const where = {};
+      const andClauses = [];
+
       if (className && className !== "all") {
-        filter.className = className;
+        andClauses.push({ className: String(className) });
       }
 
       if (sessionYear && sessionYear !== "all") {
         const cleanSessionYear = sanitizeYear(sessionYear);
-        filter.sessionYear = { $regex: new RegExp(`^${cleanSessionYear}`) };
+        andClauses.push({ sessionYear: { startsWith: cleanSessionYear } });
       }
 
       if (startDate && endDate) {
-        filter.date = { $gte: startDate, $lte: endDate };
+        andClauses.push({ date: { gte: String(startDate), lte: String(endDate) } });
       } else if (startDate) {
-        filter.date = { $gte: startDate };
+        andClauses.push({ date: { gte: String(startDate) } });
       }
 
-      const history = await studentAttendanceCollection
-        .find(filter)
-        .sort({ date: -1 })
-        .limit(100)
-        .toArray();
+      if (andClauses.length > 0) {
+        where.AND = andClauses;
+      }
+
+      const rawHistory = await prisma.studentAttendance.findMany({
+        where,
+        orderBy: { date: "desc" },
+        take: 100,
+      });
+
+      const history = serializeList(rawHistory);
 
       let totalSessions = history.length;
       let sumPresent = 0;

@@ -1,5 +1,3 @@
-const { ObjectId } = require("mongodb");
-
 function parentRoutes(app, db) {
   const studentsCol = db.collection("students");
   const attendanceCol = db.collection("students_attendance");
@@ -1232,12 +1230,7 @@ function parentRoutes(app, db) {
   app.patch("/api/parent/notices/feedback/:id/read", async (req, res) => {
     try {
       const { id } = req.params;
-      let filter = {};
-      if (ObjectId.isValid(id)) {
-        filter = { _id: new ObjectId(id) };
-      } else {
-        filter = { _id: id };
-      }
+      const filter = { _id: String(id) };
 
       await feedbacksCol.updateOne(filter, {
         $set: {

@@ -1,14 +1,6 @@
-const { ObjectId } = require("mongodb");
-
 const getIdFilter = (id) => {
-  if (ObjectId.isValid(id)) {
-    try {
-      return { $or: [{ _id: new ObjectId(id) }, { _id: String(id) }] };
-    } catch {
-      return { _id: String(id) };
-    }
-  }
-  return { _id: String(id) };
+  const clean = String(id || "");
+  return { $or: [{ _id: clean }, { id: clean }] };
 };
 
 function noticesRoutes(app, db) {

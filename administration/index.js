@@ -1,60 +1,48 @@
-const { ObjectId } = require("mongodb");
-
-const getIdFilter = (id) => {
-  const strId = String(id);
-  if (ObjectId.isValid(id)) {
-    try {
-      return { $or: [{ _id: new ObjectId(id) }, { _id: strId }, { id: strId }] };
-    } catch {
-      return { $or: [{ _id: strId }, { id: strId }] };
-    }
-  }
-  return { $or: [{ _id: strId }, { id: strId }] };
-};
-
-const getTargetCollection = async (db) => {
-  const userCount = await db.collection("user").countDocuments().catch(() => 0);
-  if (userCount > 0) return db.collection("user");
-  const usersCount = await db.collection("users").countDocuments().catch(() => 0);
-  return usersCount > 0 ? db.collection("users") : db.collection("user");
-};
-
-const resolveUserAndCol = async (db, id) => {
-  const filter = getIdFilter(id);
-  let user = await db.collection("user").findOne(filter).catch(() => null);
-  if (user) return { col: db.collection("user"), user, filter };
-  user = await db.collection("users").findOne(filter).catch(() => null);
-  if (user) return { col: db.collection("users"), user, filter };
-  const col = await getTargetCollection(db);
-  return { col, user: null, filter };
-};
+const { prisma: defaultPrisma } = require("../config/prisma");
 
 function administrationRoutes(app, db) {
+  const prisma = db?.user ? db : defaultPrisma;
+
   // 1. GET /api/admin/users - Fetch users with pagination and search filters
   app.get("/api/admin/users", async (req, res) => {
     try {
       const { page = 1, limit = 10, search = "", role = "all", status = "all" } = req.query;
-      const col = await getTargetCollection(db);
 
-      const query = {};
+      const where = {};
+      const andClauses = [];
+
       if (search && search.trim()) {
-        const regex = new RegExp(search.trim(), "i");
-        query.$or = [{ name: regex }, { email: regex }, { phone: regex }];
+        const cleanSearch = search.trim();
+        andClauses.push({
+          OR: [
+            { name: { contains: cleanSearch, mode: "insensitive" } },
+            { email: { contains: cleanSearch, mode: "insensitive" } },
+            { phone: { contains: cleanSearch, mode: "insensitive" } },
+          ],
+        });
       }
 
       if (role && role !== "all") {
-        query.role = { $regex: new RegExp(`^${role.trim()}$`, "i") };
+        andClauses.push({
+          role: { equals: role.trim(), mode: "insensitive" },
+        });
       }
 
       if (status && status !== "all") {
         if (status === "banned") {
-          query.$or = [{ isBanned: true }, { status: "banned" }];
+          andClauses.push({
+            OR: [{ isBanned: true }, { status: "banned" }],
+          });
         } else if (status === "active") {
-          query.$and = [
-            { isBanned: { $ne: true } },
-            { status: { $ne: "banned" } },
-          ];
+          andClauses.push({
+            isBanned: false,
+            status: { not: "banned" },
+          });
         }
+      }
+
+      if (andClauses.length > 0) {
+        where.AND = andClauses;
       }
 
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -62,13 +50,18 @@ function administrationRoutes(app, db) {
       const skip = (pageNum - 1) * limitNum;
 
       const [rawUsers, total] = await Promise.all([
-        col.find(query).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limitNum).toArray(),
-        col.countDocuments(query),
+        prisma.user.findMany({
+          where,
+          skip,
+          take: limitNum,
+          orderBy: { createdAt: "desc" },
+        }),
+        prisma.user.count({ where }),
       ]);
 
       const users = rawUsers.map((u) => ({
-        id: String(u._id),
-        _id: String(u._id),
+        id: String(u.id),
+        _id: String(u.id),
         name: u.name || "N/A",
         email: u.email || "",
         role: u.role || "student",
@@ -105,14 +98,17 @@ function administrationRoutes(app, db) {
       }
 
       const cleanRole = role.trim().toLowerCase();
-      const { col, user, filter } = await resolveUserAndCol(db, id);
+      const user = await prisma.user.findUnique({
+        where: { id: String(id) },
+      });
 
       if (!user) {
         return res.status(404).json({ success: false, message: "User not found" });
       }
 
-      await col.updateOne(filter, {
-        $set: {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
           role: cleanRole,
           updatedAt: new Date(),
         },
@@ -140,14 +136,17 @@ function administrationRoutes(app, db) {
       }
 
       const cleanPermissions = [...new Set(permissions.map((p) => String(p).trim()).filter(Boolean))];
-      const { col, user, filter } = await resolveUserAndCol(db, id);
+      const user = await prisma.user.findUnique({
+        where: { id: String(id) },
+      });
 
       if (!user) {
         return res.status(404).json({ success: false, message: "User not found" });
       }
 
-      await col.updateOne(filter, {
-        $set: {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
           permissions: cleanPermissions,
           updatedAt: new Date(),
         },
@@ -173,14 +172,17 @@ function administrationRoutes(app, db) {
       const isBanState = isBanned !== undefined ? Boolean(isBanned) : status === "banned";
       const statusValue = isBanState ? "banned" : "active";
 
-      const { col, user, filter } = await resolveUserAndCol(db, id);
+      const user = await prisma.user.findUnique({
+        where: { id: String(id) },
+      });
 
       if (!user) {
         return res.status(404).json({ success: false, message: "User not found" });
       }
 
-      await col.updateOne(filter, {
-        $set: {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
           isBanned: isBanState,
           status: statusValue,
           updatedAt: new Date(),
@@ -203,13 +205,17 @@ function administrationRoutes(app, db) {
   app.delete("/api/admin/users/:id", async (req, res) => {
     try {
       const { id } = req.params;
-      const { col, user, filter } = await resolveUserAndCol(db, id);
+      const user = await prisma.user.findUnique({
+        where: { id: String(id) },
+      });
 
       if (!user) {
         return res.status(404).json({ success: false, message: "User not found" });
       }
 
-      await col.deleteOne(filter);
+      await prisma.user.delete({
+        where: { id: user.id },
+      });
 
       res.json({
         success: true,

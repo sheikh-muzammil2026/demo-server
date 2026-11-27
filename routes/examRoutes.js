@@ -1,10 +1,10 @@
 const express = require("express");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList, sanitizeYear } = require("../utils/prismaHelpers");
 
 function examRoutes(collections, helpers, database) {
   const router = express.Router();
-  const { studentsCollection, seatPlansCollection, routinesCollection } =
-    collections;
-  const { sanitizeYear } = helpers;
+  const prisma = defaultPrisma;
 
   /**
    * সীট প্ল্যান সামারি রিপোর্ট API
@@ -12,17 +12,93 @@ function examRoutes(collections, helpers, database) {
    */
   router.get("/api/seat-plans/summary", async (req, res) => {
     try {
-      // ১. স্টুডেন্টদের তালিকা খোঁজা (Approved এবং Active স্ট্যাটাসসহ, রোল অনুযায়ী সর্ট)
-      const students = await studentsCollection
-        .find({ status: "Approved", activity: "active" })
-        .sort({ roll: 1, studentId: 1 })
-        .collation({ locale: "en", numericOrdering: true })
-        .toArray();
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
 
-      // ২. seat_plan কালেকশন থেকে ডাটা নিয়ে আসা
-      const seatPlans = await seatPlansCollection.find().toArray();
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => bnDigits[d] || d);
+      };
 
-      // ৩. seatPlans কে ইন-মেমোরি ম্যাপে রূপান্তর করা সহজ অনুসন্ধানের জন্য
+      const enToBn = (str) => {
+        if (!str && str !== 0) return "";
+        const enDigits = { "0": "০", "1": "১", "2": "২", "3": "৩", "4": "৪", "5": "৫", "6": "৬", "7": "৭", "8": "৮", "9": "৯" };
+        return String(str).replace(/[0-9]/g, (d) => enDigits[d] || d);
+      };
+
+      const extractDigits = (val) => {
+        if (!val && val !== 0) return "";
+        const enStr = bnToEn(val);
+        const match = enStr.match(/\d+/);
+        return match ? match[0] : String(val).trim();
+      };
+
+      const normalizeYearBn = (raw) => {
+        const clean = sanitizeYear(String(raw || ""));
+        if (!clean) return "";
+        const enDigits = bnToEn(clean).match(/\d{4}/)?.[0];
+        return enDigits ? enToBn(enDigits) : "";
+      };
+
+      const requestedYearParam = (req.query.year || req.query.sessionYear || "").trim();
+      const requestedYearBn =
+        requestedYearParam && requestedYearParam.toLowerCase() !== "all"
+          ? normalizeYearBn(requestedYearParam)
+          : "";
+
+      // ১. স্টুডেন্টদের তালিকা খোঁজা (Approved এবং Active স্ট্যাটাসসহ)
+      const allActiveStudents = await prisma.student.findMany({
+        where: {
+          status: { equals: "Approved", mode: "insensitive" },
+          activity: { equals: "active", mode: "insensitive" },
+        },
+        orderBy: [{ roll: "asc" }, { studentId: "asc" }],
+      });
+
+      // শিক্ষাবর্ষের তালিকা সংগ্রহ
+      const yearSet = new Set();
+      allActiveStudents.forEach((s) => {
+        const y = normalizeYearBn(s.sessionYear);
+        if (y) yearSet.add(y);
+      });
+
+      try {
+        const routineRecords = await prisma.routine.findMany({
+          select: { gregorianYear: true },
+          distinct: ["gregorianYear"],
+        });
+        routineRecords.forEach((ry) => {
+          const y = normalizeYearBn(ry.gregorianYear);
+          if (y) yearSet.add(y);
+        });
+      } catch (yrErr) {
+        console.warn("Could not fetch routine years for summary:", yrErr.message);
+      }
+
+      if (requestedYearBn) {
+        yearSet.add(requestedYearBn);
+      }
+
+      const years = Array.from(yearSet).sort(
+        (a, b) => Number(bnToEn(b)) - Number(bnToEn(a))
+      );
+      const academicYear = requestedYearBn || years[0] || "২০২৬";
+      if (!years.includes(academicYear)) {
+        years.unshift(academicYear);
+      }
+
+      const students = requestedYearBn
+        ? allActiveStudents.filter(
+            (s) => normalizeYearBn(s.sessionYear) === requestedYearBn
+          )
+        : allActiveStudents;
+
+      // ২. seat_plan টেবিল থেকে ডাটা নিয়ে আসা
+      const seatPlans = await prisma.seatPlan.findMany();
+
+      // ৩. seatPlans কে ইন-মেমোরি ম্যাপে রূপান্তর করা
       const seatPlanMap = {};
       seatPlans.forEach((sp) => {
         if (sp.studentId) {
@@ -30,7 +106,6 @@ function examRoutes(collections, helpers, database) {
         }
       });
 
-      // Helper to normalize Bengali class names to NFC
       const normalizeClassName = (name) => {
         if (!name) return "N/A";
         return String(name).normalize("NFC").trim();
@@ -38,59 +113,51 @@ function examRoutes(collections, helpers, database) {
 
       // ৪. শিক্ষার্থীদের হল ভিত্তিক গ্রুপ করা ও ডুপ্লিকেশন দূর করা
       const seenStudentIds = new Set();
-      const seenMongoIds = new Set();
-
       const allocatedSeats = [];
       const unassignedStudents = [];
 
       students.forEach((student) => {
         const sId = student.studentId;
-        const sMongoId = student._id.toString();
+        const sInternalId = student.id;
 
-        // ইউনিকনেস ভ্যালিডেশন
-        if (sId && seenStudentIds.has(sId)) {
-          console.warn(`Duplicate studentId detected in summary: ${sId}`);
-          return;
-        }
-        if (seenMongoIds.has(sMongoId)) {
-          console.warn(`Duplicate Mongo ID detected in summary: ${sMongoId}`);
-          return;
-        }
-
+        if (sId && seenStudentIds.has(sId)) return;
         if (sId) seenStudentIds.add(sId);
-        seenMongoIds.add(sMongoId);
 
-        // শ্রেণি নির্ধারণ
         let rawClass = "N/A";
-        if (student.divisionPreHifz?.active) {
-          rawClass = student.divisionPreHifz.class || "N/A";
-        } else if (student.divisionHifz?.active) {
-          rawClass = student.divisionHifz.class || "N/A";
-        } else if (student.divisionAcademy?.active) {
-          rawClass = student.divisionAcademy.class || "N/A";
+        const preHifz = typeof student.divisionPreHifz === "object" ? student.divisionPreHifz : {};
+        const hifz = typeof student.divisionHifz === "object" ? student.divisionHifz : {};
+        const academy = typeof student.divisionAcademy === "object" ? student.divisionAcademy : {};
+        const officeUse = typeof student.officeUse === "object" ? student.officeUse : {};
+
+        if (preHifz?.active) {
+          rawClass = preHifz.class || "N/A";
+        } else if (hifz?.active) {
+          rawClass = hifz.class || "N/A";
+        } else if (academy?.active) {
+          rawClass = academy.class || "N/A";
         } else {
-          rawClass = student.officeUse?.recommendedClass || "N/A";
+          rawClass = officeUse?.recommendedClass || student.className || "N/A";
         }
 
         const className = normalizeClassName(rawClass);
 
-        // সিট প্ল্যান তথ্য বের করা
-        const matchedPlan = seatPlanMap[sId] || seatPlanMap[sMongoId];
-        let hallNo =
+        const matchedPlan = seatPlanMap[sId] || seatPlanMap[sInternalId];
+        const studentSeatPlan = typeof student.seatPlan === "object" ? student.seatPlan : {};
+        let rawHallNo =
           matchedPlan?.room ||
           matchedPlan?.building ||
-          student.seatPlan?.hallNo ||
-          student.hallNo;
-        let seatNo =
-          matchedPlan?.seatNo || student.seatPlan?.seatNo || student.seatNo;
+          matchedPlan?.hallNo ||
+          studentSeatPlan?.hallNo;
+        let rawSeatNo =
+          matchedPlan?.seatNo || studentSeatPlan?.seatNo;
 
-        if (hallNo) hallNo = String(hallNo).trim();
-        if (seatNo) seatNo = String(seatNo).trim();
+        const hallNo = extractDigits(rawHallNo);
+        const seatNo = extractDigits(rawSeatNo);
 
         if (hallNo && seatNo && hallNo !== "" && seatNo !== "") {
           allocatedSeats.push({
             studentId: sId,
-            studentMongoId: sMongoId,
+            studentInternalId: sInternalId,
             student: {
               ...student,
               class: className,
@@ -101,7 +168,7 @@ function examRoutes(collections, helpers, database) {
         } else {
           unassignedStudents.push({
             studentId: sId,
-            studentMongoId: sMongoId,
+            studentInternalId: sInternalId,
             student: {
               ...student,
               class: className,
@@ -110,7 +177,7 @@ function examRoutes(collections, helpers, database) {
         }
       });
 
-      // ৫. allocatedSeats থেকে সরাসরি Summary গণনা করা (reduce ব্যবহার করে)
+      // ৫. allocatedSeats থেকে সরাসরি Summary গণনা করা
       const groupedData = allocatedSeats.reduce((acc, seat) => {
         const hall = seat.hallNo;
         const className = seat.student.class;
@@ -122,58 +189,11 @@ function examRoutes(collections, helpers, database) {
         return acc;
       }, {});
 
-      // ৬. সেলফ-ভ্যালিডেশন এবং ক্রস-চেক লেয়ার
-      const totalUniqueStudents = seenMongoIds.size;
-      const totalAllocatedSeats = allocatedSeats.length;
-      const totalUnassignedStudents = unassignedStudents.length;
-
-      const isCountConsistent =
-        totalUniqueStudents === totalAllocatedSeats + totalUnassignedStudents;
-
-      let classSummarySum = 0;
-      Object.keys(groupedData).forEach((hall) => {
-        Object.keys(groupedData[hall]).forEach((cls) => {
-          classSummarySum += groupedData[hall][cls];
-        });
-      });
-
-      const isSumConsistent = classSummarySum === totalAllocatedSeats;
-
-      if (!isCountConsistent || !isSumConsistent) {
-        console.warn(`[SeatPlanSummary] Crosscheck failed!
-                    - Unique Students: ${totalUniqueStudents}
-                    - Allocated + Unassigned: ${totalAllocatedSeats + totalUnassignedStudents} (Allocated: ${totalAllocatedSeats}, Unassigned: ${totalUnassignedStudents})
-                    - Class Summary Sum: ${classSummarySum}
-                    - Total Assigned Seat Count: ${totalAllocatedSeats}
-                    Recalculating using real-time fallback...`);
-
-        const fallbackGrouped = {};
-        const fallbackProcessed = new Set();
-
-        allocatedSeats.forEach((seat) => {
-          const uniqueKey = seat.studentId || seat.studentMongoId;
-          if (fallbackProcessed.has(uniqueKey)) return;
-          fallbackProcessed.add(uniqueKey);
-
-          const hall = seat.hallNo;
-          const cls = seat.student.class;
-          if (!fallbackGrouped[hall]) {
-            fallbackGrouped[hall] = {};
-          }
-          fallbackGrouped[hall][cls] = (fallbackGrouped[hall][cls] || 0) + 1;
-        });
-
-        res.status(200).json({
-          success: true,
-          data: fallbackGrouped,
-          validationError: true,
-        });
-        return;
-      }
-
       res.status(200).json({
         success: true,
         data: groupedData,
+        academicYear,
+        years,
       });
     } catch (error) {
       console.error("Seat Plan Summary Error:", error);
@@ -191,8 +211,19 @@ function examRoutes(collections, helpers, database) {
    */
   router.get("/api/seat-plan", async (req, res) => {
     try {
-      console.log("Incoming Query Params:", req.query);
-      const { hallNo, semester } = req.query;
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+
+      const {
+        hallNo,
+        academicYear: rawAcademicYear,
+        examName: rawExamName,
+        semester,
+        year,
+        sessionYear,
+      } = req.query;
+
       if (!hallNo) {
         return res.status(400).json({
           success: false,
@@ -200,208 +231,239 @@ function examRoutes(collections, helpers, database) {
         });
       }
 
-      // Convert English digits to Bengali digits helper
-      const englishToBengali = (num) => {
-        const digits = {
-          0: "০",
-          1: "১",
-          2: "২",
-          3: "৩",
-          4: "৪",
-          5: "৫",
-          6: "৬",
-          7: "৭",
-          8: "৮",
-          9: "৯",
-        };
-        return String(num)
-          .split("")
-          .map((d) => digits[d] || d)
-          .join("");
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => bnDigits[d] || d);
       };
 
-      const hallQuery = !isNaN(hallNo) ? Number(hallNo) : hallNo;
-      const bnHall = englishToBengali(hallNo);
-
-      const query = {
-        $or: [
-          { hallNo: hallQuery },
-          { hallNo: String(hallNo) },
-          { hallNo: bnHall },
-        ],
-        ...(semester && { semester: semester }),
+      const enToBn = (str) => {
+        if (!str && str !== 0) return "";
+        const enDigits = { "0": "০", "1": "১", "2": "২", "3": "৩", "4": "৪", "5": "৫", "6": "৬", "7": "৭", "8": "৮", "9": "৯" };
+        return String(str).replace(/[0-9]/g, (d) => enDigits[d] || d);
       };
 
-      console.log("Query constructed for seats:", JSON.stringify(query));
-      let data = await database
-        .collection("seats")
-        .find(query)
-        .sort({ seatNo: 1 })
-        .toArray();
+      const extractDigits = (val) => {
+        if (!val && val !== 0) return "";
+        const enStr = bnToEn(val);
+        const match = enStr.match(/\d+/);
+        return match ? match[0] : String(val).trim();
+      };
 
-      // Enrich seats with student name from 'students' collection if missing or incomplete
-      const seatStudentIds = data
-        .map((s) => s.studentId || s.student_id)
-        .filter(Boolean);
-      let studentDocs = [];
-      if (seatStudentIds.length > 0) {
-        studentDocs = await database
-          .collection("students")
-          .find({
-            studentId: { $in: seatStudentIds.map((id) => String(id)) },
-          })
-          .toArray();
-      }
+      const cleanHallNo = extractDigits(hallNo);
+      const bnHallNo = enToBn(cleanHallNo);
 
-      const studentMap = {};
-      studentDocs.forEach((s) => {
-        studentMap[String(s.studentId)] = s;
+      const requestedYearParam = String(
+        rawAcademicYear || year || sessionYear || ""
+      ).trim();
+      const cleanYear = extractDigits(requestedYearParam);
+      const bnYear = enToBn(cleanYear);
+      const requestedExam = String(rawExamName || semester || "").trim();
+
+      // স্টুডেন্টদের তালিকা খোঁজা (Approved এবং Active)
+      const allStudents = await prisma.student.findMany({
+        where: {
+          status: { equals: "Approved", mode: "insensitive" },
+          activity: { equals: "active", mode: "insensitive" },
+        },
+        orderBy: [{ roll: "asc" }, { studentId: "asc" }],
       });
 
-      data = data.map((seat) => {
-        const student = studentMap[String(seat.studentId || seat.student_id)];
-        let nameVal =
-          seat.name ||
-          seat.studentName ||
-          seat.studentNameBangla ||
-          seat.student_name;
-        let classVal =
-          seat.class ||
-          seat.className ||
-          seat.class_name ||
-          seat.classGroup ||
-          seat.jamayat;
-        let rollVal =
-          seat.roll ||
-          seat.rollNo ||
-          seat.roll_no ||
-          seat.studentId ||
-          seat.student_id;
+      // সংশ্লিষ্ট হলের সিট ফিল্টার
+      const matchedStudents = allStudents.filter((student) => {
+        const studentSeatPlan = typeof student.seatPlan === "object" ? student.seatPlan : {};
+        const sHall = extractDigits(studentSeatPlan?.hallNo);
+        if (sHall !== cleanHallNo) return false;
 
-        if (student) {
-          // Always prioritize studentNameBangla from the student profile
-          if (
-            !nameVal ||
-            nameVal === "Unknown" ||
-            nameVal === "অন্যান্য" ||
-            nameVal === seat.studentId
-          ) {
-            nameVal = student.studentNameBangla || student.name || "Unknown";
-          }
-          if (!classVal || classVal === "N/A") {
-            if (student.divisionPreHifz?.active) {
-              classVal = student.divisionPreHifz.class;
-            } else if (student.divisionHifz?.active) {
-              classVal = student.divisionHifz.class;
-            } else if (student.divisionAcademy?.active) {
-              classVal = student.divisionAcademy.class;
-            } else {
-              classVal = student.officeUse?.recommendedClass || "N/A";
-            }
-          }
-          if (!rollVal) {
-            rollVal =
-              student.roll ||
-              student.officeUse?.rollNumber ||
-              student.studentId;
-          }
+        if (cleanYear) {
+          const sYear = extractDigits(student.sessionYear || studentSeatPlan?.academicYear);
+          if (sYear && sYear !== cleanYear) return false;
         }
 
-        return {
-          ...seat,
-          seatNo: Number(seat.seatNo || seat.seat_no || 0),
-          class: classVal || "N/A",
-          name: nameVal || "Unknown",
-          roll: rollVal || "",
-          studentId:
-            seat.studentId ||
-            seat.student_id ||
-            (student ? student.studentId : ""),
-        };
+        if (requestedExam) {
+          const sExam = String(studentSeatPlan?.examName || "").trim();
+          if (sExam && sExam.toLowerCase() !== requestedExam.toLowerCase()) return false;
+        }
+
+        return true;
       });
 
-      // Fallback to students collection if seats collection has no documents
-      if (data.length === 0) {
-        console.log(
-          "No seats found in 'seats' collection, attempting fallback to 'students' collection...",
-        );
-        const students = await database
-          .collection("students")
-          .find({
-            status: "Approved",
-            $or: [
-              { hallNo: String(hallNo) },
-              { hallNo: Number(hallNo) },
-              { hallNo: bnHall },
-              { "seatPlan.hallNo": String(hallNo) },
-              { "seatPlan.hallNo": Number(hallNo) },
-              { "seatPlan.hallNo": bnHall },
-            ],
-          })
-          .toArray();
+      const formattedStudents = matchedStudents.map((s) => {
+        const sp = typeof s.seatPlan === "object" ? s.seatPlan : {};
+        let rawClass = "N/A";
+        const preHifz = typeof s.divisionPreHifz === "object" ? s.divisionPreHifz : {};
+        const hifz = typeof s.divisionHifz === "object" ? s.divisionHifz : {};
+        const academy = typeof s.divisionAcademy === "object" ? s.divisionAcademy : {};
 
-        data = students
-          .map((student) => {
-            let classVal = "N/A";
-            if (student.divisionPreHifz?.active) {
-              classVal = student.divisionPreHifz.class || "N/A";
-            } else if (student.divisionHifz?.active) {
-              classVal = student.divisionHifz.class || "N/A";
-            } else if (student.divisionAcademy?.active) {
-              classVal = student.divisionAcademy.class || "N/A";
-            } else {
-              classVal = student.officeUse?.recommendedClass || "N/A";
-            }
+        if (preHifz?.active) rawClass = preHifz.class || "N/A";
+        else if (hifz?.active) rawClass = hifz.class || "N/A";
+        else if (academy?.active) rawClass = academy.class || "N/A";
+        else rawClass = s.className || "N/A";
 
-            const currentSeatPlan = student.seatPlan || {};
-            const actualSeatNo = Number(
-              student.seatNo || currentSeatPlan.seatNo || 0,
-            );
-
-            return {
-              _id: student._id.toString(),
-              hallNo: Number(
-                student.hallNo || currentSeatPlan.hallNo || hallNo,
-              ),
-              seatNo: actualSeatNo,
-              class: classVal,
-              name:
-                student.studentNameBangla ||
-                student.name ||
-                student.studentId,
-              studentId: student.studentId,
-              roll:
-                student.roll ||
-                student.officeUse?.rollNumber ||
-                student.studentId,
-              semester: semester || "দ্বিতীয় সাময়িক",
-            };
-          })
-          .filter((s) => s.seatNo > 0);
-      }
-
-      // Ensure data is sorted in strictly ascending order based on seatNo as fallback/final check
-      data.sort(
-        (a, b) =>
-          Number(a.seatNo || a.seat_no) - Number(b.seatNo || b.seat_no),
-      );
-
-      console.log("MongoDB Search Results (data count):", data.length);
-      console.log("MongoDB Search Results:", data);
+        return {
+          _id: s.id,
+          id: s.id,
+          studentId: s.studentId,
+          studentName: s.studentNameBangla || s.studentNameEnglish || "N/A",
+          studentNameBangla: s.studentNameBangla,
+          studentNameEnglish: s.studentNameEnglish,
+          roll: s.roll || "N/A",
+          class: rawClass,
+          hallNo: cleanHallNo,
+          benchNo: sp?.benchNo || "",
+          seatNo: sp?.seatNo || "",
+          academicYear: sp?.academicYear || s.sessionYear || "২০২৬",
+          examName: sp?.examName || requestedExam,
+        };
+      });
 
       res.status(200).json({
         success: true,
-        data,
+        data: formattedStudents,
+        count: formattedStudents.length,
       });
     } catch (error) {
-      console.error("Fetch Seat Plan Error:", error);
+      console.error("GET /api/seat-plan error:", error);
       res.status(500).json({
         success: false,
-        message: "সার্ভারে সিট প্ল্যানের তথ্য পেতে সমস্যা হয়েছে।",
+        message: "সার্ভারে সিট প্ল্যান লোড করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }
   });
+
+  /**
+   * সিট প্ল্যান সেভ বা আপডেট করার হ্যান্ডলার (POST/PUT)
+   */
+  const handleSeatPlanSaveOrUpdate = async (req, res) => {
+    try {
+      const {
+        studentId,
+        id,
+        hallNo,
+        benchNo,
+        seatNo,
+        academicYear,
+        year,
+        sessionYear,
+        examName,
+        semester,
+      } = req.body;
+
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => bnDigits[d] || d);
+      };
+
+      const enToBn = (str) => {
+        if (!str && str !== 0) return "";
+        const enDigits = { "0": "০", "1": "১", "2": "২", "3": "৩", "4": "৪", "5": "৫", "6": "৬", "7": "৭", "8": "৮", "9": "৯" };
+        return String(str).replace(/[0-9]/g, (d) => enDigits[d] || d);
+      };
+
+      const extractDigits = (val) => {
+        if (!val && val !== 0) return "";
+        const enStr = bnToEn(val);
+        const match = enStr.match(/\d+/);
+        return match ? match[0] : String(val).trim();
+      };
+
+      const targetId = studentId || id;
+      if (!targetId) {
+        return res.status(400).json({
+          success: false,
+          message: "studentId অথবা id প্রয়োজন।",
+        });
+      }
+
+      const cleanHallNo = extractDigits(hallNo);
+      const cleanBenchNo = extractDigits(benchNo);
+      const cleanSeatNo = extractDigits(seatNo);
+
+      const currentStudent = await prisma.student.findFirst({
+        where: {
+          OR: [{ id: String(targetId) }, { studentId: String(targetId) }],
+        },
+      });
+
+      if (!currentStudent) {
+        return res.status(404).json({
+          success: false,
+          message: "শিক্ষার্থী পাওয়া যায়নি।",
+        });
+      }
+
+      const rawYear = academicYear || year || sessionYear || currentStudent.sessionYear || "";
+      const cleanYear = extractDigits(rawYear);
+      const cleanExamName = String(examName || semester || "").trim();
+
+      const existingSeatPlanObj = typeof currentStudent.seatPlan === "object" && currentStudent.seatPlan !== null
+        ? currentStudent.seatPlan
+        : {};
+
+      const updatedSeatPlan = {
+        ...existingSeatPlanObj,
+        hallNo: cleanHallNo,
+        benchNo: cleanBenchNo,
+        seatNo: cleanSeatNo,
+        academicYear: rawYear || cleanYear || "২০২৬",
+        examName: cleanExamName,
+      };
+
+      await prisma.student.update({
+        where: { id: currentStudent.id },
+        data: {
+          seatPlan: updatedSeatPlan,
+          updatedAt: new Date(),
+        },
+      });
+
+      if (cleanExamName && currentStudent.studentId) {
+        await prisma.seatPlan.upsert({
+          where: {
+            id: `${currentStudent.studentId}_${cleanExamName}`,
+          },
+          create: {
+            id: `${currentStudent.studentId}_${cleanExamName}`,
+            studentId: currentStudent.studentId,
+            examName: cleanExamName,
+            roll: currentStudent.roll || "",
+            hallNo: cleanHallNo,
+            seatNo: cleanSeatNo,
+            bench: cleanBenchNo,
+          },
+          update: {
+            hallNo: cleanHallNo,
+            seatNo: cleanSeatNo,
+            bench: cleanBenchNo,
+            updatedAt: new Date(),
+          },
+        }).catch(() => {});
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "সিট প্ল্যান সফলভাবে আপডেট করা হয়েছে।",
+        data: {
+          hallNo: cleanHallNo,
+          benchNo: cleanBenchNo,
+          seatNo: cleanSeatNo,
+          academicYear: rawYear || cleanYear || "২০২৬",
+          examName: cleanExamName,
+        },
+      });
+    } catch (error) {
+      console.error("Save/Update Seat Plan Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "সার্ভারে সিট প্ল্যান আপডেট করতে সমস্যা হয়েছে।",
+      });
+    }
+  };
+
+  router.post("/api/seat-plan", handleSeatPlanSaveOrUpdate);
+  router.put("/api/seat-plan", handleSeatPlanSaveOrUpdate);
 
   /**
    * পরীক্ষার তালিকা পাওয়ার API
@@ -409,8 +471,12 @@ function examRoutes(collections, helpers, database) {
    */
   router.get("/api/exams/list", async (req, res) => {
     try {
-      const examTitles = await routinesCollection.distinct("examTitle");
-      res.status(200).json({ success: true, data: examTitles });
+      const routineRecords = await prisma.routine.findMany({
+        select: { examTitle: true },
+        distinct: ["examTitle"],
+      });
+      const titles = routineRecords.map((r) => r.examTitle).filter(Boolean);
+      res.status(200).json({ success: true, data: titles });
     } catch (error) {
       console.error("Fetch exams error:", error);
       res.status(500).json({
@@ -436,33 +502,26 @@ function examRoutes(collections, helpers, database) {
         });
       }
 
-      // ১. স্টুডেন্টদের তালিকা খোঁজা (নির্দিষ্ট ক্লাস, Approved এবং Active স্ট্যাটাস)
-      const query = {
-        status: "Approved",
-        activity: "active",
-        $or: [
-          {
-            "divisionPreHifz.active": true,
-            "divisionPreHifz.class": className,
-          },
-          { "divisionHifz.active": true, "divisionHifz.class": className },
-          {
-            "divisionAcademy.active": true,
-            "divisionAcademy.class": className,
-          },
-          { "officeUse.recommendedClass": className },
-        ],
-      };
+      const cleanClass = String(className).trim();
 
-      const students = await studentsCollection
-        .find(query)
-        .sort({ roll: 1, studentId: 1 })
-        .collation({ locale: "en", numericOrdering: true })
-        .toArray();
+      const students = await prisma.student.findMany({
+        where: {
+          status: { equals: "Approved", mode: "insensitive" },
+          activity: { equals: "active", mode: "insensitive" },
+          OR: [
+            { className: { equals: cleanClass, mode: "insensitive" } },
+            { previousClass: { equals: cleanClass, mode: "insensitive" } },
+            { divisionAcademy: { path: ["class"], equals: cleanClass } },
+            { divisionHifz: { path: ["class"], equals: cleanClass } },
+            { divisionPreHifz: { path: ["class"], equals: cleanClass } },
+            { officeUse: { path: ["recommendedClass"], equals: cleanClass } },
+          ],
+        },
+        orderBy: [{ roll: "asc" }, { studentId: "asc" }],
+      });
 
-      // ২. রুটিন ও সাবজেক্ট শিডিউল খোঁজা
-      const routine = await routinesCollection.findOne({
-        examTitle: examName,
+      const routine = await prisma.routine.findFirst({
+        where: { examTitle: { equals: String(examName).trim(), mode: "insensitive" } },
       });
 
       let subjectsList = [];
@@ -473,18 +532,14 @@ function examRoutes(collections, helpers, database) {
         hijriYear = routine.hijriYear || "";
         englishYear = routine.gregorianYear || "";
 
-        if (
-          Array.isArray(routine.dates) &&
-          Array.isArray(routine.routineData)
-        ) {
+        if (Array.isArray(routine.dates) && Array.isArray(routine.routineData)) {
           const classRoutine = routine.routineData.find(
             (r) =>
-              r.class === className ||
-              r.class?.toLowerCase() === className?.toLowerCase(),
+              r.class === cleanClass ||
+              r.class?.toLowerCase() === cleanClass.toLowerCase(),
           );
 
           if (classRoutine && classRoutine.subjects) {
-            // রুটিনের তারিখগুলো ম্যাপ করে সাবজেক্ট শিডিউল তৈরি করা
             subjectsList = routine.dates
               .map((d) => {
                 const subjectName = classRoutine.subjects[d.id];
@@ -499,29 +554,14 @@ function examRoutes(collections, helpers, database) {
                 (sub) =>
                   sub.name && sub.name.trim() !== "" && sub.name !== "—",
               );
-
-            // তারিখ অনুযায়ী সর্ট করা (earliest/upcoming exam first)
-            subjectsList.sort((a, b) => {
-              const dateA = a.gregorianRaw
-                ? new Date(a.gregorianRaw)
-                : new Date(
-                    a.date.split(" ")[0].split("/").reverse().join("-"),
-                  );
-              const dateB = b.gregorianRaw
-                ? new Date(b.gregorianRaw)
-                : new Date(
-                    a.date.split(" ")[0].split("/").reverse().join("-"),
-                  );
-              return dateA - dateB;
-            });
           }
         }
       }
 
-      // ৩. স্টুডেন্টদের ডাটা ফরম্যাট করা
       const formattedStudents = students.map((student) => {
+        const officeUse = typeof student.officeUse === "object" ? student.officeUse : {};
         return {
-          roll: student.officeUse?.rollNumber || student.roll || "N/A",
+          roll: officeUse?.rollNumber || student.roll || "N/A",
           studentId: student.studentId || "N/A",
           studentName:
             student.studentNameBangla ||
@@ -530,35 +570,10 @@ function examRoutes(collections, helpers, database) {
         };
       });
 
-      // রোল অনুযায়ী সর্ট করা
-      const parseRoll = (r) => {
-        if (!r || r === "N/A") return Infinity;
-        const bnToEn = {
-          "০": "0",
-          "১": "1",
-          "২": "2",
-          "৩": "3",
-          "৪": "4",
-          "৫": "5",
-          "৬": "6",
-          "৭": "7",
-          "৮": "8",
-          "৯": "9",
-        };
-        const enStr = String(r)
-          .split("")
-          .map((char) => bnToEn[char] || char)
-          .join("");
-        const num = parseInt(enStr, 10);
-        return isNaN(num) ? Infinity : num;
-      };
-
-      formattedStudents.sort((a, b) => parseRoll(a.roll) - parseRoll(b.roll));
-
       res.status(200).json({
         success: true,
         metaData: {
-          className,
+          className: cleanClass,
           examName,
           englishYear: sanitizeYear(englishYear, "২০২৬"),
           hijriYear: sanitizeYear(hijriYear, "১৪৪৭"),

@@ -1,4 +1,6 @@
 const express = require("express");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList } = require("../utils/prismaHelpers");
 
 function routineRoutes(collections, helpers) {
   let app, actualCollections;
@@ -10,7 +12,7 @@ function routineRoutes(collections, helpers) {
   }
 
   const router = express.Router();
-  const { routinesCollection } = actualCollections;
+  const prisma = defaultPrisma;
 
   /**
    * রুটিন সেভ ও আপডেট করার API
@@ -44,41 +46,56 @@ function routineRoutes(collections, helpers) {
         });
       }
 
-      // ২. ফিল্টার অবজেক্ট তৈরি (পরীক্ষার নাম, বিভাগ ও হিজরী বছরকে ইউনিক আইডেন্টিফায়ার হিসেবে ধরা হয়েছে)
-      const filter = {
-        examTitle: examTitle,
-        hijriYear: hijriYear || "",
-        division: division || "all",
-      };
+      const cleanExamTitle = String(examTitle).trim();
+      const cleanHijri = hijriYear ? String(hijriYear).trim() : "";
+      const cleanDivision = division ? String(division).trim() : "all";
 
-      // ৩. আপডেট ডাটা অবজেক্ট
-      const updateDoc = {
-        $set: {
-          examTitle,
-          hijriYear: hijriYear || "",
-          gregorianYear: gregorianYear || "",
-          note: note || "",
-          dates,
-          routineData,
-          division: division || "all",
-          academyType: academyType || "all",
-          updatedAt: new Date(),
+      const existingRoutine = await prisma.routine.findFirst({
+        where: {
+          examTitle: { equals: cleanExamTitle, mode: "insensitive" },
+          hijriYear: cleanHijri,
+          division: cleanDivision,
         },
-        $setOnInsert: {
-          createdAt: new Date(),
-        },
-      };
-
-      // ৪. MongoDB তে Upsert (Save or Update) করা
-      const result = await routinesCollection.updateOne(filter, updateDoc, {
-        upsert: true,
       });
 
-      // ৫. সফল রেসপন্স
+      let result;
+      if (existingRoutine) {
+        result = await prisma.routine.update({
+          where: { id: existingRoutine.id },
+          data: {
+            examTitle: cleanExamTitle,
+            hijriYear: cleanHijri,
+            gregorianYear: gregorianYear || "",
+            note: note || "",
+            dates: dates,
+            routineData: routineData,
+            division: cleanDivision,
+            academyType: academyType || "all",
+            updatedAt: new Date(),
+          },
+        });
+      } else {
+        result = await prisma.routine.create({
+          data: {
+            examTitle: cleanExamTitle,
+            hijriYear: cleanHijri,
+            gregorianYear: gregorianYear || "",
+            note: note || "",
+            dates: dates,
+            routineData: routineData,
+            division: cleanDivision,
+            academyType: academyType || "all",
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+      }
+
+      // সফল রেসপন্স
       res.status(200).json({
         success: true,
         message: "রুটিন ডেটাবেসে সফলভাবে সেভ ও আপডেট করা হয়েছে।",
-        data: result,
+        data: serializeDoc(result),
       });
     } catch (error) {
       console.error("Routine save error:", error);
@@ -105,28 +122,26 @@ function routineRoutes(collections, helpers) {
       }
 
       const cleanTitle = examTitle.trim();
-      const filter = {
-        examTitle: { $regex: new RegExp(`^${cleanTitle}$`, "i") },
+      const where = {
+        examTitle: { equals: cleanTitle, mode: "insensitive" },
       };
 
-      // শুধুমাত্র hijriYear পাঠানো হলে ফিল্টারে যোগ হবে (ডিফল্ট ফাঁকা স্ট্রিং দিয়ে রুটিন বাদ দেওয়া যাবে না)
       if (hijriYear && hijriYear.trim()) {
-        filter.hijriYear = hijriYear.trim();
+        where.hijriYear = hijriYear.trim();
       }
 
       if (division && division.trim() && division.trim() !== "all") {
-        filter.division = division.trim();
+        where.division = division.trim();
       }
 
-      // সর্বশেষ আপডেটেড রুটিন খোঁজা
-      const existingRoutine = await routinesCollection.findOne(filter, {
-        sort: { updatedAt: -1, _id: -1 },
+      const existingRoutine = await prisma.routine.findFirst({
+        where,
+        orderBy: { updatedAt: "desc" },
       });
 
       if (existingRoutine) {
-        return res.status(200).json({ success: true, data: existingRoutine });
+        return res.status(200).json({ success: true, data: serializeDoc(existingRoutine) });
       } else {
-        // রুটিন না থাকলে 404 এর বদলে 200 সহ data: null ফেরত দেওয়া যাতে ব্রাউজারে লাল নেটওয়ার্ক এরর না ওঠে
         return res.status(200).json({
           success: false,
           data: null,

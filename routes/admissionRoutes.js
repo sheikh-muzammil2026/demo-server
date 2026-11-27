@@ -1,16 +1,10 @@
 const express = require("express");
-const { ObjectId } = require("mongodb");
+const { prisma: defaultPrisma } = require("../config/prisma");
+const { serializeDoc, serializeList, sanitizeYear } = require("../utils/prismaHelpers");
 
 function admissionRoutes(collections, helpers) {
   const router = express.Router();
-  const {
-    admissionCollection,
-    deletedIdsCollection,
-    countersCollection,
-    studentsCollection,
-    settingsCollection,
-  } = collections;
-  const { sanitizeYear } = helpers;
+  const prisma = collections?.admission ? collections : defaultPrisma;
 
   /**
    * নতুন ভর্তি আবেদন সাবমিট করার API
@@ -18,7 +12,7 @@ function admissionRoutes(collections, helpers) {
    */
   router.post("/api/admissions", async (req, res) => {
     try {
-      const newApplication = req.body;
+      const newApplication = { ...req.body };
 
       if (newApplication.sessionYear) {
         newApplication.sessionYear = sanitizeYear(
@@ -27,16 +21,23 @@ function admissionRoutes(collections, helpers) {
         );
       }
 
-      newApplication.studentId = "Pending"; // প্রারম্ভিক অবস্থায় Pending থাকবে
-      newApplication.status = "Pending";
-      newApplication.createdAt = new Date();
+      delete newApplication.id;
+      delete newApplication._id;
 
-      const result = await admissionCollection.insertOne(newApplication);
+      newApplication.studentId = "Pending";
+      newApplication.status = "Pending";
+      newApplication.activity = newApplication.activity || "active";
+      newApplication.createdAt = new Date();
+      newApplication.updatedAt = new Date();
+
+      const created = await prisma.admission.create({
+        data: newApplication,
+      });
 
       res.status(201).json({
         success: true,
         message: "ভর্তি ফরমটি সফলভাবে ডাটাবেজে সংরক্ষিত হয়েছে!",
-        insertedId: result.insertedId,
+        insertedId: created.id,
       });
     } catch (error) {
       console.error("ডাটা সেভ করতে সমস্যা হয়েছে:", error);
@@ -53,12 +54,12 @@ function admissionRoutes(collections, helpers) {
    */
   router.get("/api/admissions", async (req, res) => {
     try {
-      const applications = await admissionCollection
-        .find({})
-        .sort({ createdAt: -1 })
-        .toArray();
-      res.json({ success: true, data: applications });
+      const rawApplications = await prisma.admission.findMany({
+        orderBy: { createdAt: "desc" },
+      });
+      res.json({ success: true, data: serializeList(rawApplications) });
     } catch (error) {
+      console.error("Fetch admissions error:", error);
       res.status(500).json({
         success: false,
         message: "আবেদনপত্র নিয়ে আসতে সমস্যা হয়েছে।",
@@ -72,17 +73,14 @@ function admissionRoutes(collections, helpers) {
    */
   router.patch("/api/admissions/:id", async (req, res) => {
     try {
-      const id = req.params.id;
+      const id = String(req.params.id);
       const { status } = req.body;
 
-      if (!ObjectId.isValid(id)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
-      }
-
-      const filter = { _id: new ObjectId(id) };
-      const existingStudent = await admissionCollection.findOne(filter);
+      const existingStudent = await prisma.admission.findFirst({
+        where: {
+          OR: [{ id }, { studentId: id }],
+        },
+      });
 
       if (!existingStudent) {
         return res
@@ -90,75 +88,67 @@ function admissionRoutes(collections, helpers) {
           .json({ success: false, message: "আবেদনটি পাওয়া যায়নি।" });
       }
 
-      let updateDoc = { $set: { status: status } };
+      const updateData = { status, updatedAt: new Date() };
 
       if (
         status === "Approved" &&
-        (existingStudent.studentId === "Pending" ||
-          !existingStudent.studentId)
+        (existingStudent.studentId === "Pending" || !existingStudent.studentId)
       ) {
         let nextIdNumber;
 
-        const reusableId = await deletedIdsCollection.findOneAndDelete(
-          {},
-          { sort: { sequence_value: 1 } },
-        );
+        // চেক করা কোনো রিসাইকেল করার মত আইডি আছে কি না
+        const reusableId = await prisma.deletedStudentId.findFirst({
+          orderBy: { sequenceValue: "asc" },
+        });
 
         if (reusableId) {
-          nextIdNumber = reusableId.sequence_value;
+          nextIdNumber = reusableId.sequenceValue;
+          await prisma.deletedStudentId.delete({
+            where: { id: reusableId.id },
+          }).catch(() => {});
         } else {
-          const counterResult = await countersCollection.findOneAndUpdate(
-            { _id: "studentId" },
-            { $inc: { sequence_value: 1 } },
-            { returnDocument: "after", upsert: true },
-          );
-          nextIdNumber = counterResult.sequence_value;
+          const counterResult = await prisma.counter.upsert({
+            where: { id: "studentId" },
+            create: { id: "studentId", sequenceValue: 1 },
+            update: { sequenceValue: { increment: 1 } },
+          });
+          nextIdNumber = counterResult.sequenceValue;
         }
 
         const formattedSequence = String(nextIdNumber).padStart(2, "0");
         const generatedStudentId = `04${formattedSequence}`;
-
-        updateDoc.$set.studentId = generatedStudentId;
+        updateData.studentId = generatedStudentId;
       }
 
-      const result = await admissionCollection.updateOne(filter, updateDoc);
+      const updatedStudent = await prisma.admission.update({
+        where: { id: existingStudent.id },
+        data: updateData,
+      });
 
-      if (result.modifiedCount === 1 || result.matchedCount === 1) {
-        const updatedStudent = await admissionCollection.findOne(filter);
+      if (status === "Approved") {
+        // Sync to students table
+        const studentPayload = { ...updatedStudent };
+        delete studentPayload.id;
 
-        if (status === "Approved") {
-          // Copy/update in studentsCollection
-          const studentFilter = { studentId: updatedStudent.studentId };
-          const studentDoc = {
-            ...updatedStudent,
-            activity: updatedStudent.activity || "active",
-          };
-          delete studentDoc._id; // Ensure we don't duplicate/change original _id
-
-          await studentsCollection.updateOne(
-            studentFilter,
-            { $set: studentDoc },
-            { upsert: true },
-          );
-        } else {
-          // If updated to a non-Approved status, remove from studentsCollection
-          if (updatedStudent.studentId) {
-            await studentsCollection.deleteOne({
-              studentId: updatedStudent.studentId,
-            });
-          }
-        }
-
-        res.json({
-          success: true,
-          message: `আবেদনটি সফলভাবে ${status === "Approved" ? "অনুমোদন" : "আপডেট"} করা হয়েছে।`,
-          studentId: updatedStudent.studentId,
+        await prisma.student.upsert({
+          where: { studentId: updatedStudent.studentId },
+          create: studentPayload,
+          update: studentPayload,
         });
       } else {
-        res
-          .status(400)
-          .json({ success: false, message: "কোনো পরিবর্তন করা হয়নি।" });
+        // If updated to a non-Approved status, remove from students table
+        if (updatedStudent.studentId && updatedStudent.studentId !== "Pending") {
+          await prisma.student.deleteMany({
+            where: { studentId: updatedStudent.studentId },
+          }).catch(() => {});
+        }
       }
+
+      res.json({
+        success: true,
+        message: `আবেদনটি সফলভাবে ${status === "Approved" ? "অনুমোদন" : "আপডেট"} করা হয়েছে।`,
+        studentId: updatedStudent.studentId,
+      });
     } catch (error) {
       console.error("স্ট্যাটাস আপডেট করতে সমস্যা হয়েছে:", error);
       res
@@ -173,15 +163,12 @@ function admissionRoutes(collections, helpers) {
    */
   router.delete("/api/admissions/:id", async (req, res) => {
     try {
-      const id = req.params.id;
-      if (!ObjectId.isValid(id)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
-      }
-
-      const query = { _id: new ObjectId(id) };
-      const student = await admissionCollection.findOne(query);
+      const id = String(req.params.id);
+      const student = await prisma.admission.findFirst({
+        where: {
+          OR: [{ id }, { studentId: id }],
+        },
+      });
 
       if (!student) {
         return res
@@ -195,33 +182,31 @@ function admissionRoutes(collections, helpers) {
         student.studentId.startsWith("04")
       ) {
         const rawSeqNumber = parseInt(student.studentId.slice(2), 10);
-
         if (!isNaN(rawSeqNumber)) {
-          await deletedIdsCollection.insertOne({
-            sequence_value: rawSeqNumber,
-            deletedAt: new Date(),
-          });
+          await prisma.deletedStudentId.create({
+            data: {
+              sequenceValue: rawSeqNumber,
+              deletedAt: new Date(),
+            },
+          }).catch(() => {});
         }
       }
 
-      const result = await admissionCollection.deleteOne(query);
+      await prisma.admission.delete({
+        where: { id: student.id },
+      });
 
-      if (result.deletedCount === 1) {
-        if (student.studentId) {
-          await studentsCollection.deleteOne({
-            studentId: student.studentId,
-          });
-        }
-        res.json({
-          success: true,
-          message:
-            "ভর্তি আবেদনটি সফলভাবে মুছে ফেলা হয়েছে এবং আইডিটি পুনরায় ব্যবহারের জন্য খালি করা হয়েছে।",
-        });
-      } else {
-        res
-          .status(404)
-          .json({ success: false, message: "আবেদনটি খুঁজে পাওয়া যায়নি।" });
+      if (student.studentId && student.studentId !== "Pending") {
+        await prisma.student.deleteMany({
+          where: { studentId: student.studentId },
+        }).catch(() => {});
       }
+
+      res.json({
+        success: true,
+        message:
+          "ভর্তি আবেদনটি সফলভাবে মুছে ফেলা হয়েছে এবং আইডিটি পুনরায় ব্যবহারের জন্য খালি করা হয়েছে।",
+      });
     } catch (error) {
       console.error("আবেদন মুছতে সমস্যা হয়েছে:", error);
       res.status(500).json({
@@ -237,18 +222,15 @@ function admissionRoutes(collections, helpers) {
    */
   router.get("/api/admissions/edit/:id", async (req, res) => {
     try {
-      const id = req.params.id;
-      if (!ObjectId.isValid(id)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
-      }
-
-      const student = await admissionCollection.findOne({
-        _id: new ObjectId(id),
+      const id = String(req.params.id);
+      const student = await prisma.admission.findFirst({
+        where: {
+          OR: [{ id }, { studentId: id }],
+        },
       });
+
       if (student) {
-        res.json({ success: true, data: student });
+        res.json({ success: true, data: serializeDoc(student) });
       } else {
         res.status(404).json({
           success: false,
@@ -269,57 +251,53 @@ function admissionRoutes(collections, helpers) {
    */
   router.put("/api/admissions/edit/:id", async (req, res) => {
     try {
-      const id = req.params.id;
-      if (!ObjectId.isValid(id)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
-      }
-
-      const { _id, createdAt, updatedAt, ...updateData } = req.body;
+      const id = String(req.params.id);
+      const { _id, id: bodyId, createdAt, updatedAt, ...updateData } = req.body;
 
       if (updateData.sessionYear) {
         updateData.sessionYear = sanitizeYear(updateData.sessionYear, "২০২৬");
       }
 
-      const result = await admissionCollection.updateOne(
-        { _id: new ObjectId(id) },
-        { $set: updateData },
-      );
+      const existing = await prisma.admission.findFirst({
+        where: {
+          OR: [{ id }, { studentId: id }],
+        },
+      });
 
-      if (result.matchedCount > 0) {
-        // Sync to studentsCollection if approved
-        const updatedAdmission = await admissionCollection.findOne({
-          _id: new ObjectId(id),
-        });
-        if (
-          updatedAdmission &&
-          updatedAdmission.status === "Approved" &&
-          updatedAdmission.studentId
-        ) {
-          const studentFilter = { studentId: updatedAdmission.studentId };
-          const studentDoc = {
-            ...updatedAdmission,
-            activity: updatedAdmission.activity || "active",
-          };
-          delete studentDoc._id; // Ensure we don't try to change original _id
-
-          await studentsCollection.updateOne(
-            studentFilter,
-            { $set: studentDoc },
-            { upsert: true },
-          );
-        }
-        res.json({
-          success: true,
-          message: "শিক্ষার্থীর প্রোফাইল সফলভাবে আপডেট করা হয়েছে।",
-        });
-      } else {
-        res.status(404).json({
+      if (!existing) {
+        return res.status(404).json({
           success: false,
           message: "শিক্ষার্থীর তথ্য পাওয়া যায়নি।",
         });
       }
+
+      const updatedAdmission = await prisma.admission.update({
+        where: { id: existing.id },
+        data: {
+          ...updateData,
+          updatedAt: new Date(),
+        },
+      });
+
+      if (
+        updatedAdmission.status === "Approved" &&
+        updatedAdmission.studentId &&
+        updatedAdmission.studentId !== "Pending"
+      ) {
+        const studentPayload = { ...updatedAdmission };
+        delete studentPayload.id;
+
+        await prisma.student.upsert({
+          where: { studentId: updatedAdmission.studentId },
+          create: studentPayload,
+          update: studentPayload,
+        });
+      }
+
+      res.json({
+        success: true,
+        message: "শিক্ষার্থীর প্রোফাইল সফলভাবে আপডেট করা হয়েছে।",
+      });
     } catch (error) {
       console.error("PUT Error:", error);
       res
@@ -334,19 +312,20 @@ function admissionRoutes(collections, helpers) {
    */
   router.put("/api/admission-settings", async (req, res) => {
     try {
-      const { _id, type, ...settingsData } = req.body;
+      const { _id, id, type, ...settingsData } = req.body;
 
-      await settingsCollection.updateOne(
-        { type: "admission_guideline" },
-        {
-          $set: {
-            type: "admission_guideline",
-            ...settingsData,
-            updatedAt: new Date(),
-          },
+      await prisma.setting.upsert({
+        where: { type: "admission_guideline" },
+        create: {
+          type: "admission_guideline",
+          data: settingsData,
+          updatedAt: new Date(),
         },
-        { upsert: true },
-      );
+        update: {
+          data: settingsData,
+          updatedAt: new Date(),
+        },
+      });
 
       res.json({
         success: true,
@@ -366,11 +345,24 @@ function admissionRoutes(collections, helpers) {
    */
   router.get("/api/admission-settings", async (req, res) => {
     try {
-      const settings = await settingsCollection.findOne({
-        type: "admission_guideline",
+      const settings = await prisma.setting.findUnique({
+        where: { type: "admission_guideline" },
       });
-      res.json({ success: true, data: settings || {} });
+
+      if (!settings || !settings.data) {
+        return res.json({ success: true, data: {} });
+      }
+
+      const merged = {
+        id: settings.id,
+        _id: settings.id,
+        type: settings.type,
+        ...(typeof settings.data === "object" ? settings.data : {}),
+      };
+
+      res.json({ success: true, data: serializeDoc(merged) });
     } catch (error) {
+      console.error("Get admission settings error:", error);
       res
         .status(500)
         .json({ success: false, message: "ডাটা লোড করা সম্ভব হয়নি।" });
