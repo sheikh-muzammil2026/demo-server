@@ -27,6 +27,11 @@ const errorHandler = (err, req, res, next) => {
  * 404 Route Not Found Handler
  */
 const notFoundHandler = (req, res) => {
+  const origin = req.headers.origin;
+  if (origin && isOriginAllowed(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+  }
   res.status(404).json({
     success: false,
     message: `API Route not found: ${req.method} ${req.originalUrl}`,

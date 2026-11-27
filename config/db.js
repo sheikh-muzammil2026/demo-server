@@ -787,6 +787,8 @@ const getCollections = () => collections;
 
 module.exports = {
   prisma,
+  database,
+  collections,
   connectDB,
   getDatabase,
   getCollections,
