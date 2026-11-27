@@ -6,8 +6,9 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "build": "prisma generate",
-    "vercel-build": "prisma generate",
+    "postinstall": "npx prisma generate",
+    "build": "npx prisma generate",
+    "vercel-build": "npx prisma generate",
     "migrate:activity": "node scripts/migrate-student-activity.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
